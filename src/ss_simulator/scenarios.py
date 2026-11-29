@@ -1,31 +1,358 @@
 from __future__ import annotations
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from src.crops import SHARED_CROPS
-from src.ss_simulator.crop import apply_crop
-from src.ss_simulator.encode import save_png
-from src.ss_simulator.records import build_screenshot_record, save_record
-from src.ss_simulator.renderers.pdfium import PdfiumRenderer
+import hashlib
+import json
+import numpy as np
+import pypdfium2 as pdfium
 import sys
+from src.crops import CropName, CropPosition, SHARED_CROPS
+from src.generator.prompt_page import build_content_map, build_ink_map
+from src.ss_simulator.crop import DEFAULT_VIEWER_BG_RGB, apply_crop, apply_screen_limit
+from src.ss_simulator.encode import EncodeFormat, SubsamplingName, save_encoded
+from src.ss_simulator.records import (
+    build_screenshot_record,
+    compute_file_sha256,
+    get_git_commit_hash,
+    load_generator_metadata,
+    save_record,
+)
+from src.ss_simulator.renderers import get_renderer
+from src.ss_simulator.renderers.base import BASE_DPI, PdfRenderer, RenderResult
+from src.ss_simulator.renderers.pdfium import PdfiumRenderer
+from src.ss_simulator.theme import ThemeName, apply_theme
 
-STAGE1_DPI = 96.0
+DEFAULT_SNIP_DPI = 120.0
 
-def run_stage1_screenshot(pdf_path: str | Path, output_dir: str | Path, page_index: int = 0, dpi: float = STAGE1_DPI) -> tuple[Path, Path]:
+@dataclass(frozen = True)
+class EncodingSpec:
+    fmt: EncodeFormat = "png"
+    quality: int = 85
+    subsampling: SubsamplingName = "4:2:0"
+
+@dataclass(frozen = True)
+class ScenarioGridConfig:
+    renderer: str = "pdfium"
+    subpixel_text: bool = False
+    image_smoothing: bool = True
+    scalings: tuple[float, ...] = (1.0, 1.25)
+    zooms: tuple[float, ...] = (1.0,)
+    screen_sizes_px: tuple[tuple[int, int] | None, ...] = ((1920, 1080),)
+    crops: tuple[CropName, ...] = ("whole_page", "half_page", "tight_text")
+    half_page_positions: tuple[CropPosition, ...] = ("top",)
+    themes: tuple[ThemeName, ...] = ("light", "dark_invert")
+    encodings: tuple[EncodingSpec, ...] = (
+        EncodingSpec(fmt = "png"),
+        EncodingSpec(fmt = "jpeg", quality = 90, subsampling = "4:4:4"),
+        EncodingSpec(fmt = "jpeg", quality = 85, subsampling = "4:2:0"),
+        EncodingSpec(fmt = "jpeg", quality = 70, subsampling = "4:2:0"),
+    )
+    seeds: tuple[int, ...] = (0,)
+    viewer_margin_px: int = 0
+    pages: tuple[int, ...] | None = None
+    skip_cached: bool = True
+
+def build_scenario_id(params: dict[str, object]) -> str:
+    canonical = json.dumps(params, sort_keys = True, separators = (",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+
+def is_scenario_cached(image_path: Path, json_path: Path, expected_pdf_sha256: str,
+                       expected_renderer_version: str | None = None) -> bool:
+    if not image_path.exists() or not json_path.exists():
+        return False
+    try:
+        record = json.loads(json_path.read_text(encoding = "utf-8"))
+    except (OSError, ValueError):
+        return False
+    if record.get("source_pdf_sha256") != expected_pdf_sha256:
+        return False
+    if expected_renderer_version is not None:
+        scenario = record.get("scenario")
+        if not isinstance(scenario, dict):
+            return False
+        return scenario.get("renderer_version") == expected_renderer_version
+    return True
+
+def load_grid_config(config_path: str | Path) -> ScenarioGridConfig:
+    defaults = ScenarioGridConfig()
+    raw = json.loads(Path(config_path).read_text(encoding = "utf-8"))
+
+    if "encodings" in raw:
+        encodings = tuple(EncodingSpec(**enc) for enc in raw["encodings"])
+    else:
+        encodings = defaults.encodings
+
+    if "screen_sizes_px" in raw:
+        screen_size_list: list[tuple[int, int] | None] = []
+        for size in raw["screen_sizes_px"]:
+            if size is not None:
+                screen_size_list.append((int(size[0]), int(size[1])))
+            else:
+                screen_size_list.append(None)
+        screen_sizes = tuple(screen_size_list)
+    else:
+        screen_sizes = defaults.screen_sizes_px
+
+    if raw.get("pages") is not None:
+        pages: tuple[int, ...] | None = tuple(raw["pages"])
+    else:
+        pages = None
+
+    return ScenarioGridConfig(
+        renderer = raw.get("renderer", defaults.renderer),
+        subpixel_text = raw.get("subpixel_text", defaults.subpixel_text),
+        image_smoothing = raw.get("image_smoothing", defaults.image_smoothing),
+        scalings = tuple(raw.get("scalings", defaults.scalings)),
+        zooms = tuple(raw.get("zooms", defaults.zooms)),
+        screen_sizes_px = screen_sizes,
+        crops = tuple(raw.get("crops", defaults.crops)),
+        half_page_positions = tuple(raw.get("half_page_positions", defaults.half_page_positions)),
+        themes = tuple(raw.get("themes", defaults.themes)),
+        encodings = encodings,
+        seeds = tuple(raw.get("seeds", defaults.seeds)),
+        viewer_margin_px = raw.get("viewer_margin_px", defaults.viewer_margin_px),
+        pages = pages,
+        skip_cached = raw.get("skip_cached", defaults.skip_cached),
+    )
+
+def _build_renderer(cfg: ScenarioGridConfig) -> PdfRenderer:
+    if cfg.renderer == "pdfium":
+        return get_renderer(name = cfg.renderer, subpixel_text = cfg.subpixel_text,
+                            image_smoothing = cfg.image_smoothing)
+    return get_renderer(name = cfg.renderer)
+
+def _get_page_count(pdf_path: Path) -> int:
+    doc = pdfium.PdfDocument(str(pdf_path))
+    try:
+        return len(doc)
+    finally:
+        doc.close()
+
+def _extract_text_box_px(rendered_rgb: np.ndarray) -> tuple[int, int, int, int] | None:
+    ink_map = build_ink_map(background = rendered_rgb)
+    content_map = build_content_map(ink_map = ink_map)
+    ys, xs = np.nonzero(content_map)
+    if ys.size == 0:
+        return None
+    return (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+
+def run_stage1_screenshot(pdf_path: str | Path, output_dir: str | Path, page_index: int = 0,
+                          dpi: float = DEFAULT_SNIP_DPI, subpixel_text: bool = True,
+                          image_smoothing: bool = True,
+                          generator_json_path: str | Path | None = None,
+                          marker_word: str | None = None) -> tuple[Path, Path]:
     pdf_path = Path(pdf_path)
     output_dir = Path(output_dir)
+    pdf_sha256 = compute_file_sha256(path = pdf_path)
+    scaling = round(dpi / BASE_DPI, 4)
 
-    renderer = PdfiumRenderer()
-    rendered = renderer.render(pdf_path = pdf_path, page_index = page_index, dpi = dpi)
-    cropped, crop_info = apply_crop(image = rendered.image, spec = SHARED_CROPS["whole_page"])
+    renderer = PdfiumRenderer(subpixel_text = subpixel_text, image_smoothing = image_smoothing)
+    try:
+        rendered = renderer.render(pdf_path = pdf_path, page_index = page_index, scaling = scaling, zoom = 1.0,
+                                   dpi = dpi)
+        renderer_version = renderer.version
+    finally:
+        renderer.close()
 
-    stem = f"{pdf_path.stem}_p{page_index + 1:03d}_{renderer.name}_{int(round(dpi))}dpi"
-    png_path, encode_info = save_png(image = cropped, output_path = output_dir / f"{stem}.png", dpi = dpi)
+    themed, theme_info = apply_theme(image = rendered.image, theme = "light")
+    cropped, crop_info = apply_crop(image = themed, spec = SHARED_CROPS["whole_page"], dpi = dpi)
+    limited, screen_info = apply_screen_limit(image = cropped, screen_size_px = None)
+
+    scenario_settings: dict[str, object] = {
+        "scaling": scaling,
+        "zoom": 1.0,
+        "effective_dpi": float(dpi),
+        "screen_size_px": None,
+        "crop_name": "whole_page",
+        "crop_position": "center",
+        "theme": "light",
+        "seed": 0,
+        "encoding": asdict(EncodingSpec(fmt = "png")),
+        "subpixel_text": subpixel_text,
+        "image_smoothing": image_smoothing,
+        "renderer_version": renderer_version,
+    }
+    scenario_id = build_scenario_id(params = {"page_index": page_index, "renderer": renderer.name, **scenario_settings})
+    stem = f"{pdf_path.stem}_p{page_index + 1:03d}_{renderer.name}_{int(round(dpi))}dpi_{scenario_id}"
+
+    png_path, encode_info = save_encoded(image = limited, output_path = output_dir / f"{stem}.png", dpi = dpi,
+                                         fmt = "png")
     record = build_screenshot_record(pdf_path = pdf_path, image_path = png_path, render_result = rendered,
-                                     crop_info = crop_info, encode_info = encode_info)
+                                     crop_info = crop_info, encode_info = encode_info,
+                                     source_pdf_sha256 = pdf_sha256, theme_info = theme_info,
+                                     screen_info = screen_info, scenario_id = scenario_id,
+                                     scenario_settings = scenario_settings,
+                                     image_size_px = (int(limited.shape[1]), int(limited.shape[0])),
+                                     generator_json_path = generator_json_path, marker_word = marker_word)
     json_path = save_record(record = record, json_path = output_dir / f"{stem}.json")
     return png_path, json_path
+
+def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
+                      config: ScenarioGridConfig | None = None,
+                      generator_json_path: str | Path | None = None,
+                      marker_word: str | None = None) -> list[tuple[Path, Path]]:
+    pdf_path = Path(pdf_path)
+    output_dir = Path(output_dir)
+    if config is not None:
+        cfg = config
+    else:
+        cfg = ScenarioGridConfig()
+
+    pdf_sha256 = compute_file_sha256(path = pdf_path)
+    commit_hash = get_git_commit_hash()
+    gen_meta = load_generator_metadata(generator_json_path = generator_json_path)
+    renderer = _build_renderer(cfg = cfg)
+
+    page_count = _get_page_count(pdf_path = pdf_path)
+    if cfg.pages is not None:
+        page_indices = list(cfg.pages)
+    else:
+        page_indices = list(range(page_count))
+
+    render_cache: dict[tuple[int, float, float, tuple[int, int] | None], RenderResult] = {}
+    text_box_cache: dict[tuple[int, float, float, tuple[int, int] | None], tuple[int, int, int,
+    int] | None] = {}
+    outputs: list[tuple[Path, Path]] = []
+
+    try:
+        renderer_version = renderer.version
+        for page_index in page_indices:
+            for scaling in cfg.scalings:
+                for zoom in cfg.zooms:
+                    effective_dpi = round(BASE_DPI * scaling * zoom, 4)
+
+                    for screen_size in cfg.screen_sizes_px:
+                        if cfg.renderer == "pdfjs":
+                            cache_screen = screen_size
+                        else:
+                            cache_screen = None
+                        cache_key = (page_index, scaling, zoom, cache_screen)
+
+                        if screen_size is not None:
+                            screen_size_json: list[int] | None = list(screen_size)
+                        else:
+                            screen_size_json = None
+
+                        for crop_name in cfg.crops:
+                            spec = SHARED_CROPS[crop_name]
+                            if crop_name == "half_page":
+                                positions = cfg.half_page_positions
+                            else:
+                                positions = (spec.position,)
+
+                            if crop_name == "whole_page":
+                                viewer_margin_px = cfg.viewer_margin_px
+                            else:
+                                viewer_margin_px = 0
+
+                            for pos in positions:
+                                if crop_name == "half_page" and pos == "random":
+                                    seeds = cfg.seeds
+                                else:
+                                    seeds = (cfg.seeds[0],)
+
+                                for seed in seeds:
+                                    for theme in cfg.themes:
+                                        for enc in cfg.encodings:
+                                            scenario_settings: dict[str, object] = {
+                                                "scaling": scaling,
+                                                "zoom": zoom,
+                                                "effective_dpi": effective_dpi,
+                                                "screen_size_px": screen_size_json,
+                                                "crop_name": crop_name,
+                                                "crop_position": pos,
+                                                "theme": theme,
+                                                "seed": seed,
+                                                "encoding": asdict(enc),
+                                                "viewer_margin_px": viewer_margin_px,
+                                                "subpixel_text": cfg.subpixel_text,
+                                                "image_smoothing": cfg.image_smoothing,
+                                                "renderer_version": renderer_version,
+                                            }
+                                            scenario_id = build_scenario_id(params = {
+                                                "page_index": page_index,
+                                                "renderer": renderer.name,
+                                                **scenario_settings,
+                                            })
+                                            if enc.fmt == "jpeg":
+                                                ext = "jpg"
+                                            else:
+                                                ext = "png"
+                                            stem = f"{pdf_path.stem}_p{page_index + 1:03d}_{scenario_id}"
+                                            img_path = output_dir / f"{stem}.{ext}"
+                                            json_path = output_dir / f"{stem}.json"
+
+                                            if cfg.skip_cached and is_scenario_cached(
+                                                    image_path = img_path, json_path = json_path,
+                                                    expected_pdf_sha256 = pdf_sha256,
+                                                    expected_renderer_version = renderer_version):
+                                                outputs.append((img_path, json_path))
+                                                continue
+
+                                            if cache_key not in render_cache:
+                                                render_cache[cache_key] = renderer.render(
+                                                    pdf_path = pdf_path, page_index = page_index, scaling = scaling,
+                                                    zoom = zoom, dpi = effective_dpi, screen_size_px = screen_size)
+                                            rendered = render_cache[cache_key]
+
+                                            text_box_px: tuple[int, int, int, int] | None = None
+                                            if crop_name == "tight_text":
+                                                if cache_key not in text_box_cache:
+                                                    text_box_cache[cache_key] = _extract_text_box_px(
+                                                        rendered_rgb = rendered.image)
+                                                text_box_px = text_box_cache[cache_key]
+                                                if text_box_px is None:
+                                                    continue
+
+                                            themed, theme_info = apply_theme(image = rendered.image, theme = theme)
+                                            cropped, crop_info = apply_crop(
+                                                image = themed, spec = spec, dpi = effective_dpi,
+                                                text_box_px = text_box_px, position = pos, seed = seed,
+                                                viewer_margin_px = viewer_margin_px,
+                                                viewer_bg_rgb = DEFAULT_VIEWER_BG_RGB)
+                                            limited, screen_info = apply_screen_limit(image = cropped,
+                                                                                      screen_size_px = screen_size)
+
+                                            saved_img, encode_info = save_encoded(
+                                                image = limited, output_path = img_path, dpi = effective_dpi,
+                                                fmt = enc.fmt, quality = enc.quality, subsampling = enc.subsampling)
+                                            record = build_screenshot_record(
+                                                pdf_path = pdf_path, image_path = saved_img, render_result = rendered,
+                                                crop_info = crop_info, encode_info = encode_info,
+                                                source_pdf_sha256 = pdf_sha256, theme_info = theme_info,
+                                                screen_info = screen_info, scenario_id = scenario_id,
+                                                scenario_settings = scenario_settings,
+                                                image_size_px = (int(limited.shape[1]), int(limited.shape[0])),
+                                                generator_json_path = generator_json_path,
+                                                generator_metadata = gen_meta, marker_word = marker_word,
+                                                simulator_commit = commit_hash)
+                                            saved_json = save_record(record = record, json_path = json_path)
+                                            outputs.append((saved_img, saved_json))
+    finally:
+        renderer.close()
+
+    return outputs
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         raise SystemExit()
-    out_dir = sys.argv[2] if len(sys.argv) >= 3 else "sim_stage1"
-    png_out, json_out = run_stage1_screenshot(pdf_path = sys.argv[1], output_dir = out_dir)
+    pdf_arg = sys.argv[1]
+    if len(sys.argv) >= 3:
+        out_dir = sys.argv[2]
+    else:
+        out_dir = "sim_stage1"
+
+    if len(sys.argv) >= 4 and sys.argv[3].endswith(".json"):
+        grid_cfg = load_grid_config(config_path = sys.argv[3])
+        if len(sys.argv) >= 5:
+            gen_json: str | None = sys.argv[4]
+        else:
+            gen_json = None
+        run_scenario_grid(pdf_path = pdf_arg, output_dir = out_dir, config = grid_cfg,
+                          generator_json_path = gen_json)
+    else:
+        if len(sys.argv) >= 4:
+            dpi_arg = float(sys.argv[3])
+        else:
+            dpi_arg = DEFAULT_SNIP_DPI
+        run_stage1_screenshot(pdf_path = pdf_arg, output_dir = out_dir, dpi = dpi_arg)
