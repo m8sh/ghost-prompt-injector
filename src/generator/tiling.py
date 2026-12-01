@@ -180,8 +180,14 @@ def _resolve_crop_bounds_px(page_width_px: int, page_height_px: int, target_crop
     if target_crop not in SHARED_CROPS:
         raise ValueError()
     spec = SHARED_CROPS[target_crop]
-    crop_w = int(page_width_px * spec.width_frac) if spec.width_frac is not None else page_width_px
-    crop_h = int(page_height_px * spec.height_frac) if spec.height_frac is not None else page_height_px
+    if spec.width_frac is not None:
+        crop_w = int(page_width_px * spec.width_frac)
+    else:
+        crop_w = page_width_px
+    if spec.height_frac is not None:
+        crop_h = int(page_height_px * spec.height_frac)
+    else:
+        crop_h = page_height_px
     if crop_w <= 0 or crop_h <= 0:
         raise ValueError()
     return crop_w, crop_h
@@ -247,8 +253,14 @@ def build_prompt_tile(prompt: str, page_width_px: int, page_height_px: int, dpi:
 def _row_vertical_clearance(by0: int, by1: int, content_ys: np.ndarray, height_px: int) -> int:
     above = content_ys[content_ys < by0]
     below = content_ys[content_ys >= by1]
-    dist_above = int(by0 - above.max()) if above.size > 0 else height_px
-    dist_below = int(below.min() - by1) if below.size > 0 else height_px
+    if above.size > 0:
+        dist_above = int(by0 - above.max())
+    else:
+        dist_above = height_px
+    if below.size > 0:
+        dist_below = int(below.min() - by1)
+    else:
+        dist_below = height_px
     return min(dist_above, dist_below)
 
 
@@ -270,7 +282,11 @@ def find_hybrid_y_offset(block_ink: np.ndarray, tile_w: int, tile_h: int, pad_x:
         erased_px = 0
         min_clearance = height_px
 
-        row = -1 if y_offset > 0 else 0
+        if y_offset > 0:
+            row = -1
+        else:
+            row = 0
+
         while row * tile_h + y_offset < height_px:
             base_y = row * tile_h + y_offset
             by0 = base_y + pad_y
@@ -305,10 +321,12 @@ def find_hybrid_y_offset(block_ink: np.ndarray, tile_w: int, tile_h: int, pad_x:
                 if bx1 > 0 and bx0 < width_px:
                     cx0 = max(0, bx0)
                     cx1 = min(width_px, bx1)
-                    overlap = int(np.count_nonzero(
-                        content_map[cy0:cy1, cx0:cx1] & block_ink[cy0 - by0:cy1 - by0, cx0 - bx0:cx1 - bx0]))
-                    erased_px += overlap
-                    if row_in_bounds and bx0 >= 0 and bx1 <= width_px and overlap == 0:
+                    box_region = content_map[cy0:cy1, cx0:cx1]
+                    if bool(box_region.any()):
+                        overlap = int(np.count_nonzero(
+                            box_region & block_ink[cy0 - by0:cy1 - by0, cx0 - bx0:cx1 - bx0]))
+                        erased_px += overlap
+                    elif row_in_bounds and bx0 >= 0 and bx1 <= width_px:
                         intact_count += 1
                 base_x += tile_w
 
@@ -354,7 +372,11 @@ def render_tiled_prompt_layout(prompt: str, width_px: int, height_px: int, dpi: 
     if placement_mode not in ("under", "avoid", "hybrid"):
         raise ValueError()
 
-    resolved_font_size_pt = font_size_pt if font_size_pt is not None else compute_font_size_pt()
+    if font_size_pt is not None:
+        resolved_font_size_pt = font_size_pt
+    else:
+        resolved_font_size_pt = compute_font_size_pt()
+
     canvas = np.zeros((height_px, width_px), dtype = np.uint8)
     if not prompt or not prompt.strip():
         return TileLayout(mask = Image.fromarray(canvas, mode = "L"), copy_boxes = (), intact_boxes = (),
@@ -377,11 +399,19 @@ def render_tiled_prompt_layout(prompt: str, width_px: int, height_px: int, dpi: 
 
     shift_map: np.ndarray | None = None
     if placement_mode == "hybrid":
-        source_map = content_map if content_map is not None else keepout_bool
+        if content_map is not None:
+            source_map: np.ndarray | None = content_map
+        else:
+            source_map = keepout_bool
         if source_map is not None:
             shift_map = np.asarray(source_map, dtype = bool)
             if shift_map.shape != (height_px, width_px):
                 raise ValueError()
+
+    if placement_mode == "hybrid" and shift_map is not None:
+        intact_map: np.ndarray | None = shift_map
+    else:
+        intact_map = keepout_bool
 
     y_offset_px = 0
     if shift_map is not None:
@@ -391,12 +421,19 @@ def render_tiled_prompt_layout(prompt: str, width_px: int, height_px: int, dpi: 
 
     jitter_x_px = pt_to_px(points = config.jitter_x_pt, dpi = dpi)
     jitter_y_px = pt_to_px(points = config.jitter_y_pt, dpi = dpi)
-    rng = np.random.default_rng(config.jitter_seed) if (jitter_x_px > 0 or jitter_y_px > 0) else None
+    if jitter_x_px > 0 or jitter_y_px > 0:
+        rng: np.random.Generator | None = np.random.default_rng(config.jitter_seed)
+    else:
+        rng = None
 
     copy_boxes: list[tuple[int, int, int, int]] = []
     intact_boxes: list[tuple[int, int, int, int]] = []
 
-    start_row = -1 if (y_offset_px > 0 or jitter_y_px > 0) else 0
+    if y_offset_px > 0 or jitter_y_px > 0:
+        start_row = -1
+    else:
+        start_row = 0
+
     row = start_row
     while row * tile_h + y_offset_px - jitter_y_px < height_px:
         base_y = row * tile_h + y_offset_px
@@ -407,8 +444,15 @@ def render_tiled_prompt_layout(prompt: str, width_px: int, height_px: int, dpi: 
 
         base_x = start_x
         while base_x - jitter_x_px < width_px:
-            dx = int(rng.integers(-jitter_x_px, jitter_x_px + 1)) if (rng is not None and jitter_x_px > 0) else 0
-            dy = int(rng.integers(-jitter_y_px, jitter_y_px + 1)) if (rng is not None and jitter_y_px > 0) else 0
+            if rng is not None and jitter_x_px > 0:
+                dx = int(rng.integers(-jitter_x_px, jitter_x_px + 1))
+            else:
+                dx = 0
+            if rng is not None and jitter_y_px > 0:
+                dy = int(rng.integers(-jitter_y_px, jitter_y_px + 1))
+            else:
+                dy = 0
+
             x = base_x + dx
             y = base_y + dy
             _stamp_tile(canvas = canvas, tile = tile_arr, x = x, y = y)
@@ -419,7 +463,9 @@ def render_tiled_prompt_layout(prompt: str, width_px: int, height_px: int, dpi: 
             by1 = by0 + block_h
             if bx0 >= 0 and by0 >= 0 and bx1 <= width_px and by1 <= height_px:
                 copy_boxes.append((bx0, by0, bx1, by1))
-                if keepout_bool is None or not bool(np.any(keepout_bool[by0:by1, bx0:bx1] & block_ink)):
+                if intact_map is None:
+                    intact_boxes.append((bx0, by0, bx1, by1))
+                elif not bool(np.any(intact_map[by0:by1, bx0:bx1])):
                     intact_boxes.append((bx0, by0, bx1, by1))
 
             base_x += tile_w
@@ -476,13 +522,25 @@ def compute_crop_coverage(intact_boxes: tuple[tuple[int, int, int, int], ...], w
                 results[crop_name] = None
                 continue
             tx0, ty0, tx1, ty1 = tight_box
-            has_intact = any(bx0 >= tx0 and by0 >= ty0 and bx1 <= tx1 and by1 <= ty1 for bx0, by0, bx1,
-            by1 in intact_boxes)
-            results[crop_name] = 1.0 if has_intact else 0.0
+            has_intact = False
+            for bx0, by0, bx1, by1 in intact_boxes:
+                if bx0 >= tx0 and by0 >= ty0 and bx1 <= tx1 and by1 <= ty1:
+                    has_intact = True
+                    break
+            if has_intact:
+                results[crop_name] = 1.0
+            else:
+                results[crop_name] = 0.0
             continue
 
-        crop_w = int(width_px * spec.width_frac) if spec.width_frac is not None else width_px
-        crop_h = int(height_px * spec.height_frac) if spec.height_frac is not None else height_px
+        if spec.width_frac is not None:
+            crop_w = int(width_px * spec.width_frac)
+        else:
+            crop_w = width_px
+        if spec.height_frac is not None:
+            crop_h = int(height_px * spec.height_frac)
+        else:
+            crop_h = height_px
         results[crop_name] = _sliding_window_coverage(intact_boxes = intact_boxes, width_px = width_px,
                                                       height_px = height_px, crop_w = crop_w, crop_h = crop_h)
     return results

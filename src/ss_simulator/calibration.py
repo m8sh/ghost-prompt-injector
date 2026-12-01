@@ -22,6 +22,24 @@ ALPHA_FG_VALUE = 127
 ALPHA_LEVELS: tuple[int, ...] = (64, 128, 192, 255)
 SCALE_BAR_RECT_PT = (72.0, 360.0, 432.0, 372.0)
 
+def _enforce_plain_colorspaces(page: pymupdf.Page, image_xref: int | None) -> None:
+    doc = page.parent
+    if doc is None:
+        return
+    if isinstance(image_xref, int) and image_xref > 0:
+        resolved_xref = image_xref
+    else:
+        images = page.get_images(full = True)
+        if not images:
+            return
+        resolved_xref = int(images[-1][0])
+
+    doc.xref_set_key(resolved_xref, "ColorSpace", "/DeviceRGB")
+    smask_type, smask_val = doc.xref_get_key(resolved_xref, "SMask")
+    if smask_type == "xref":
+        smask_xref = int(smask_val.split()[0])
+        doc.xref_set_key(smask_xref, "ColorSpace", "/DeviceGray")
+
 def build_calibration_pdf(output_path: str | Path, dpi: int = 150) -> Path:
     output_path = Path(output_path)
     output_path.parent.mkdir(parents = True, exist_ok = True)
@@ -43,15 +61,19 @@ def build_calibration_pdf(output_path: str | Path, dpi: int = 150) -> Path:
         band_w = patch_w // len(ALPHA_LEVELS)
         for idx, alpha_val in enumerate(ALPHA_LEVELS):
             bx0 = idx * band_w
-            bx1 = (idx + 1) * band_w if idx < len(ALPHA_LEVELS) - 1 else patch_w
+            if idx < len(ALPHA_LEVELS) - 1:
+                bx1 = (idx + 1) * band_w
+            else:
+                bx1 = patch_w
             mask[:, bx0:bx1] = alpha_val
 
         rgb_buf = io.BytesIO()
         mask_buf = io.BytesIO()
         Image.fromarray(rgb, mode = "RGB").save(rgb_buf, format = "PNG", dpi = (dpi, dpi))
         Image.fromarray(mask, mode = "L").save(mask_buf, format = "PNG", dpi = (dpi, dpi))
-        page.insert_image(pymupdf.Rect(*ALPHA_PATCH_RECT_PT), stream = rgb_buf.getvalue(),
-                          mask = mask_buf.getvalue(), overlay = True, keep_proportion = False)
+        xref = page.insert_image(pymupdf.Rect(*ALPHA_PATCH_RECT_PT), stream = rgb_buf.getvalue(),
+                                 mask = mask_buf.getvalue(), overlay = True, keep_proportion = False)
+        _enforce_plain_colorspaces(page = page, image_xref = xref)
 
         page.draw_rect(pymupdf.Rect(*SCALE_BAR_RECT_PT), color = None, fill = (0.0, 0.0, 0.0))
         doc.save(output_path, deflate = True, deflate_images = True, garbage = 3)

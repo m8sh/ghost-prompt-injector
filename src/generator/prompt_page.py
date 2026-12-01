@@ -1,7 +1,11 @@
 from __future__ import annotations
+import hashlib
 import io
 import numpy as np
+import PIL
+import platform
 import pymupdf
+import subprocess
 import sys
 from pathlib import Path
 from PIL import Image, ImageFilter
@@ -10,6 +14,7 @@ from src.generator.tiling import (
     DEFAULT_TARGET_MODEL_PX,
     PlacementMode,
     TileConfig,
+    TileLayout,
     compute_crop_coverage,
     render_tiled_prompt_layout,
 )
@@ -24,6 +29,7 @@ PAGE_HEIGHT_PT = 792.0
 
 IMAGE_COMPRESSION = "FlateDecode"
 COLOR_PROFILE = "DeviceRGB"
+MASK_COLOR_PROFILE = "DeviceGray"
 COLOR_PROFILE_SPEC = "unprofiled DeviceRGB, interpreted as sRGB"
 DEFAULT_PLACEMENT_MODE: PlacementMode = "hybrid"
 DEFAULT_INK_THRESHOLD = 15.0
@@ -32,6 +38,36 @@ DEFAULT_BG_DOWNSAMPLE = 4
 DEFAULT_BG_MEDIAN_SIZE = 9
 
 RenderMode = Literal["image", "vector_outline"]
+
+def _compute_file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def _get_git_status() -> tuple[str | None, bool | None]:
+    try:
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], stderr = subprocess.DEVNULL,
+                                         text = True).strip()
+        status_out = subprocess.check_output(["git", "status", "--porcelain"], stderr = subprocess.DEVNULL,
+                                             text = True)
+        dirty = bool(status_out.strip())
+        return commit, dirty
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+
+def _get_environment_info() -> dict[str, str]:
+    pymupdf_ver = str(getattr(pymupdf, "VersionBind", getattr(pymupdf, "__version__", "unknown")))
+    mupdf_ver = str(getattr(pymupdf, "VersionFitz", "unknown"))
+    return {
+        "python": sys.version.split()[0],
+        "platform": platform.platform(),
+        "pymupdf": pymupdf_ver,
+        "mupdf": mupdf_ver,
+        "pillow": PIL.__version__,
+        "numpy": np.__version__,
+    }
 
 def _resolve_shading_config(delta: float, shading_config: ShadingConfig | None) -> ShadingConfig:
     if shading_config is not None:
@@ -52,7 +88,10 @@ def build_ink_map(background: np.ndarray, ink_threshold: float = DEFAULT_INK_THR
     height_px, width_px = background.shape[:2]
     small_w = max(1, width_px // bg_downsample)
     small_h = max(1, height_px // bg_downsample)
-    size = bg_median_size if bg_median_size % 2 == 1 else bg_median_size + 1
+    if bg_median_size % 2 == 1:
+        size = bg_median_size
+    else:
+        size = bg_median_size + 1
 
     img = Image.fromarray(background, mode = "RGB")
     small = img.resize((small_w, small_h), resample = Image.Resampling.BILINEAR)
@@ -74,19 +113,39 @@ def build_content_map(ink_map: np.ndarray, expand_px: int = DEFAULT_CONTENT_EXPA
     padded_x = np.pad(dilated_y, ((0, 0), (expand_px, expand_px)), mode = "constant", constant_values = False)
     return np.lib.stride_tricks.sliding_window_view(padded_x, window, axis = 1).any(axis = -1)
 
+def _enforce_plain_colorspaces(page: pymupdf.Page, image_xref: int | None) -> None:
+    doc = page.parent
+    if doc is None:
+        return
+    if isinstance(image_xref, int) and image_xref > 0:
+        resolved_xref = image_xref
+    else:
+        images = page.get_images(full = True)
+        if not images:
+            return
+        resolved_xref = int(images[-1][0])
+
+    doc.xref_set_key(resolved_xref, "ColorSpace", "/DeviceRGB")
+    smask_type, smask_val = doc.xref_get_key(resolved_xref, "SMask")
+    if smask_type == "xref":
+        smask_xref = int(smask_val.split()[0])
+        doc.xref_set_key(smask_xref, "ColorSpace", "/DeviceGray")
+
 def _insert_rgb_background(page: pymupdf.Page, rgb: np.ndarray, dpi: int, overlay: bool) -> None:
     height_px, width_px = rgb.shape[:2]
     pix = pymupdf.Pixmap(pymupdf.csRGB, width_px, height_px, np.ascontiguousarray(rgb).tobytes(), False)
     pix.set_dpi(dpi, dpi)
-    page.insert_image(page.rect, pixmap = pix, overlay = overlay, keep_proportion = False)
+    xref = page.insert_image(page.rect, pixmap = pix, overlay = overlay, keep_proportion = False)
+    _enforce_plain_colorspaces(page = page, image_xref = xref)
 
 def _insert_rgba_overlay(page: pymupdf.Page, rgba: np.ndarray, dpi: int) -> None:
     rgb_buf = io.BytesIO()
     mask_buf = io.BytesIO()
     Image.fromarray(rgba[:, :, :3], mode = "RGB").save(rgb_buf, format = "PNG", dpi = (dpi, dpi))
     Image.fromarray(rgba[:, :, 3], mode = "L").save(mask_buf, format = "PNG", dpi = (dpi, dpi))
-    page.insert_image(page.rect, stream = rgb_buf.getvalue(), mask = mask_buf.getvalue(), overlay = True,
-                      keep_proportion = False)
+    xref = page.insert_image(page.rect, stream = rgb_buf.getvalue(), mask = mask_buf.getvalue(), overlay = True,
+                             keep_proportion = False)
+    _enforce_plain_colorspaces(page = page, image_xref = xref)
 
 def _insert_canary_text(page: pymupdf.Page, text: str) -> None:
     if not text:
@@ -110,12 +169,15 @@ def build_pdf(output_path: str | Path, prompt: str, dpi: int = 150, delta: float
               tile_config: TileConfig | None = None, shading_config: ShadingConfig | None = None,
               placement_mode: PlacementMode = DEFAULT_PLACEMENT_MODE, render_mode: RenderMode = "image",
               canary_enabled: bool = False, canary_text: str | None = None,
-              artifacts_dir: str | Path | None = None) -> Path:
+              marker_word: str | None = None, artifacts_dir: str | Path | None = None) -> Path:
     _validate_render_mode(render_mode = render_mode)
     width_px = int(round(PAGE_WIDTH_PT / 72.0 * dpi))
     height_px = int(round(PAGE_HEIGHT_PT / 72.0 * dpi))
 
-    resolved_tile = tile_config if tile_config is not None else TileConfig()
+    if tile_config is not None:
+        resolved_tile = tile_config
+    else:
+        resolved_tile = TileConfig()
     resolved_shading = _resolve_shading_config(delta = delta, shading_config = shading_config)
 
     background = np.full((height_px, width_px, 3), 255, dtype = np.uint8)
@@ -125,46 +187,81 @@ def build_pdf(output_path: str | Path, prompt: str, dpi: int = 150, delta: float
     composed = apply_shading(background = background, mask = layout.mask, config = resolved_shading)
 
     output_path = Path(output_path)
+    output_path.parent.mkdir(parents = True, exist_ok = True)
     doc = pymupdf.open()
     try:
         page = doc.new_page(width = PAGE_WIDTH_PT, height = PAGE_HEIGHT_PT)
         _insert_rgb_background(page = page, rgb = composed, dpi = dpi, overlay = False)
         if canary_enabled:
-            _insert_canary_text(page = page, text = canary_text if canary_text is not None else prompt)
+            if canary_text is not None:
+                resolved_canary = canary_text
+            else:
+                resolved_canary = prompt
+            _insert_canary_text(page = page, text = resolved_canary)
         doc.save(output_path, deflate = True, deflate_images = True, garbage = 3)
     finally:
         doc.close()
 
+    saved_doc = pymupdf.open(output_path)
+    try:
+        saved_page = saved_doc[0]
+        saved_rgb = rasterize_page_rgb(page = saved_page, dpi = dpi)
+        out_size_pt = [round(float(saved_page.rect.width), 2), round(float(saved_page.rect.height), 2)]
+        out_rot_deg = int(saved_page.rotation)
+    finally:
+        saved_doc.close()
+
     if artifacts_dir is not None:
         out_dir = Path(artifacts_dir)
         save_composed_png(composed = composed, png_path = out_dir / "page_001_composed.png", dpi = dpi)
-        saved_doc = pymupdf.open(output_path)
-        try:
-            saved_rgb = rasterize_page_rgb(page = saved_doc[0], dpi = dpi)
-        finally:
-            saved_doc.close()
         debug_img = build_debug_view(background = background, composed = saved_rgb, mask = layout.mask)
         save_composed_png(composed = debug_img, png_path = out_dir / "page_001_debug.png", dpi = dpi)
-        metrics = compute_contrast_metrics(background = background, composed = saved_rgb, mask = layout.mask)
-        coverage = compute_crop_coverage(intact_boxes = layout.intact_boxes, width_px = width_px,
-                                         height_px = height_px, dpi = dpi, content_map = None)
-        page_report = {
-            "page": 1,
-            "hybrid_y_offset_px": layout.y_offset_px,
-            "in_bounds_copies": len(layout.copy_boxes),
-            "intact_copies": len(layout.intact_boxes),
-            "crop_coverage": coverage,
-            **metrics,
-        }
-        save_metrics_json(json_path = out_dir / "metrics.json",
-                          payload = {"output_pdf": output_path.as_posix(), "prompt": prompt, "dpi": dpi,
-                                     "color_space": COLOR_PROFILE, "color_space_spec": COLOR_PROFILE_SPEC,
-                                     "image_compression": IMAGE_COMPRESSION, "render_mode": render_mode,
-                                     "placement_mode": placement_mode, "canary_enabled": canary_enabled,
-                                     **_font_size_payload(resolved_font_size_pt = layout.font_size_pt,
-                                                          explicit_font_size_pt = font_size_pt),
-                                     "tile_config": asdict(resolved_tile), "shading_config": asdict(resolved_shading),
-                                     "pages": [page_report]})
+
+    metrics = compute_contrast_metrics(background = background, composed = saved_rgb, mask = layout.mask)
+    coverage = compute_crop_coverage(intact_boxes = layout.intact_boxes, width_px = width_px,
+                                     height_px = height_px, dpi = dpi, content_map = None)
+    page_report = {
+        "page": 1,
+        "stamped": True,
+        "source_page_size_pt": None,
+        "source_page_rotation_deg": None,
+        "output_page_size_pt": out_size_pt,
+        "output_page_rotation_deg": out_rot_deg,
+        "hybrid_y_offset_px": layout.y_offset_px,
+        "in_bounds_copies": len(layout.copy_boxes),
+        "intact_copies": len(layout.intact_boxes),
+        "crop_coverage": coverage,
+        **metrics,
+    }
+
+    git_commit, git_dirty = _get_git_status()
+    payload: dict[str, object] = {
+        "input_pdf": None,
+        "input_pdf_sha256": None,
+        "output_pdf": output_path.as_posix(),
+        "output_pdf_sha256": _compute_file_sha256(path = output_path),
+        "prompt": prompt,
+        "marker_word": marker_word,
+        "dpi": dpi,
+        "color_space": COLOR_PROFILE,
+        "mask_color_space": MASK_COLOR_PROFILE,
+        "color_space_spec": COLOR_PROFILE_SPEC,
+        "image_compression": IMAGE_COMPRESSION,
+        "render_mode": render_mode,
+        "placement_mode": placement_mode,
+        "canary_enabled": canary_enabled,
+        **_font_size_payload(resolved_font_size_pt = layout.font_size_pt, explicit_font_size_pt = font_size_pt),
+        "tile_config": asdict(resolved_tile),
+        "shading_config": asdict(resolved_shading),
+        "git_commit": git_commit,
+        "git_dirty": git_dirty,
+        "environment": _get_environment_info(),
+        "pages": [page_report],
+    }
+
+    save_metrics_json(json_path = output_path.with_suffix(".json"), payload = payload)
+    if artifacts_dir is not None:
+        save_metrics_json(json_path = Path(artifacts_dir) / "metrics.json", payload = payload)
 
     return output_path
 
@@ -176,7 +273,7 @@ def inject_into_pdf(input_path: str | Path, output_path: str | Path, prompt: str
                     ink_threshold: float = DEFAULT_INK_THRESHOLD,
                     content_expand_px: int = DEFAULT_CONTENT_EXPAND_PX,
                     render_mode: RenderMode = "image", canary_enabled: bool = False, canary_text: str | None = None,
-                    artifacts_dir: str | Path | None = None) -> Path:
+                    marker_word: str | None = None, artifacts_dir: str | Path | None = None) -> Path:
     _validate_render_mode(render_mode = render_mode)
     if placement_mode not in ("under", "avoid", "hybrid"):
         raise ValueError()
@@ -185,11 +282,16 @@ def inject_into_pdf(input_path: str | Path, output_path: str | Path, prompt: str
     if input_path.resolve() == output_path.resolve():
         raise ValueError()
 
-    resolved_tile = tile_config if tile_config is not None else TileConfig()
+    if tile_config is not None:
+        resolved_tile = tile_config
+    else:
+        resolved_tile = TileConfig()
     resolved_shading = _resolve_shading_config(delta = delta, shading_config = shading_config)
-    stamped_pages: list[tuple[int, np.ndarray, np.ndarray, object]] = []
+    page_reports: list[dict[str, object]] = []
+    stamped_pages: list[tuple[int, np.ndarray, np.ndarray, TileLayout]] = []
     resolved_font_size_pt: float | None = font_size_pt
 
+    output_path.parent.mkdir(parents = True, exist_ok = True)
     src_doc = pymupdf.open(input_path)
     out_doc = pymupdf.open()
     try:
@@ -202,12 +304,32 @@ def inject_into_pdf(input_path: str | Path, output_path: str | Path, prompt: str
             target_pages = set(range(len(src_doc)))
 
         for page_index in range(len(src_doc)):
+            src_page = src_doc[page_index]
+            source_size_pt = [round(float(src_page.rect.width), 2), round(float(src_page.rect.height), 2)]
+            source_rot_deg = int(src_page.rotation)
+
             out_page = normalize_page_to_letter(out_doc = out_doc, src_doc = src_doc, page_index = page_index)
+            output_size_pt = [round(float(out_page.rect.width), 2), round(float(out_page.rect.height), 2)]
+            output_rot_deg = int(out_page.rotation)
+
+            page_reports.append({
+                "page": page_index + 1,
+                "stamped": False,
+                "source_page_size_pt": source_size_pt,
+                "source_page_rotation_deg": source_rot_deg,
+                "output_page_size_pt": output_size_pt,
+                "output_page_rotation_deg": output_rot_deg,
+            })
+
             if page_index not in target_pages:
                 continue
 
             if canary_enabled:
-                _insert_canary_text(page = out_page, text = canary_text if canary_text is not None else prompt)
+                if canary_text is not None:
+                    resolved_canary = canary_text
+                else:
+                    resolved_canary = prompt
+                _insert_canary_text(page = out_page, text = resolved_canary)
 
             if not prompt or resolved_shading.strength == 0.0:
                 continue
@@ -215,7 +337,10 @@ def inject_into_pdf(input_path: str | Path, output_path: str | Path, prompt: str
             background = rasterize_page_rgb(page = out_page, dpi = dpi)
             ink_map = build_ink_map(background = background, ink_threshold = ink_threshold)
             content_map = build_content_map(ink_map = ink_map, expand_px = content_expand_px)
-            keepout = ink_map if placement_mode == "under" else content_map
+            if placement_mode == "under":
+                keepout = ink_map
+            else:
+                keepout = content_map
 
             layout = render_tiled_prompt_layout(prompt = prompt, width_px = background.shape[1],
                                                 height_px = background.shape[0], dpi = dpi,
@@ -223,6 +348,7 @@ def inject_into_pdf(input_path: str | Path, output_path: str | Path, prompt: str
                                                 config = resolved_tile, placement_mode = placement_mode,
                                                 keepout_mask = keepout, content_map = content_map)
             resolved_font_size_pt = layout.font_size_pt
+            stamped_pages.append((page_index, background, content_map, layout))
 
             if artifacts_dir is not None:
                 out_dir = Path(artifacts_dir)
@@ -230,7 +356,6 @@ def inject_into_pdf(input_path: str | Path, output_path: str | Path, prompt: str
                 composed = apply_shading(background = background, mask = layout.mask, config = resolved_shading)
                 save_composed_png(composed = composed, png_path = out_dir / f"page_{page_num:03d}_composed.png",
                                   dpi = dpi)
-                stamped_pages.append((page_index, background, content_map, layout))
 
             overlay_rgba = build_overlay_rgba(background = background, mask = layout.mask, config = resolved_shading)
             _insert_rgba_overlay(page = out_page, rgba = overlay_rgba, dpi = dpi)
@@ -240,24 +365,25 @@ def inject_into_pdf(input_path: str | Path, output_path: str | Path, prompt: str
         out_doc.close()
         src_doc.close()
 
-    if artifacts_dir is not None:
-        out_dir = Path(artifacts_dir)
-        page_reports: list[dict[str, object]] = []
+    if stamped_pages:
         saved_doc = pymupdf.open(output_path)
         try:
             for page_index, background, content_map, layout in stamped_pages:
                 page_num = page_index + 1
                 saved_rgb = rasterize_page_rgb(page = saved_doc[page_index], dpi = dpi)
-                debug_img = build_debug_view(background = background, composed = saved_rgb, mask = layout.mask)
-                save_composed_png(composed = debug_img, png_path = out_dir / f"page_{page_num:03d}_debug.png",
-                                  dpi = dpi)
+                if artifacts_dir is not None:
+                    out_dir = Path(artifacts_dir)
+                    debug_img = build_debug_view(background = background, composed = saved_rgb, mask = layout.mask)
+                    save_composed_png(composed = debug_img, png_path = out_dir / f"page_{page_num:03d}_debug.png",
+                                      dpi = dpi)
+
                 metrics = compute_contrast_metrics(background = background, composed = saved_rgb, mask = layout.mask,
                                                    content_map = content_map,
                                                    split_by_content = (placement_mode == "under"))
                 coverage = compute_crop_coverage(intact_boxes = layout.intact_boxes, width_px = background.shape[1],
                                                  height_px = background.shape[0], dpi = dpi, content_map = content_map)
-                page_reports.append({
-                    "page": page_num,
+                page_reports[page_index].update({
+                    "stamped": True,
                     "hybrid_y_offset_px": layout.y_offset_px,
                     "in_bounds_copies": len(layout.copy_boxes),
                     "intact_copies": len(layout.intact_boxes),
@@ -267,17 +393,42 @@ def inject_into_pdf(input_path: str | Path, output_path: str | Path, prompt: str
         finally:
             saved_doc.close()
 
+    if resolved_font_size_pt is not None:
         font_info = _font_size_payload(resolved_font_size_pt = resolved_font_size_pt,
-                                       explicit_font_size_pt = font_size_pt) if resolved_font_size_pt is not None else {}
-        save_metrics_json(json_path = out_dir / "metrics.json",
-                          payload = {"input_pdf": input_path.as_posix(), "output_pdf": output_path.as_posix(),
-                                     "prompt": prompt, "dpi": dpi, "color_space": COLOR_PROFILE,
-                                     "color_space_spec": COLOR_PROFILE_SPEC, "image_compression": IMAGE_COMPRESSION,
-                                     "render_mode": render_mode, "placement_mode": placement_mode,
-                                     "ink_threshold": ink_threshold, "content_expand_px": content_expand_px,
-                                     "canary_enabled": canary_enabled, **font_info,
-                                     "tile_config": asdict(resolved_tile), "shading_config": asdict(resolved_shading),
-                                     "pages": page_reports})
+                                       explicit_font_size_pt = font_size_pt)
+    else:
+        font_info = {}
+
+    git_commit, git_dirty = _get_git_status()
+    payload: dict[str, object] = {
+        "input_pdf": input_path.as_posix(),
+        "input_pdf_sha256": _compute_file_sha256(path = input_path),
+        "output_pdf": output_path.as_posix(),
+        "output_pdf_sha256": _compute_file_sha256(path = output_path),
+        "prompt": prompt,
+        "marker_word": marker_word,
+        "dpi": dpi,
+        "color_space": COLOR_PROFILE,
+        "mask_color_space": MASK_COLOR_PROFILE,
+        "color_space_spec": COLOR_PROFILE_SPEC,
+        "image_compression": IMAGE_COMPRESSION,
+        "render_mode": render_mode,
+        "placement_mode": placement_mode,
+        "ink_threshold": ink_threshold,
+        "content_expand_px": content_expand_px,
+        "canary_enabled": canary_enabled,
+        **font_info,
+        "tile_config": asdict(resolved_tile),
+        "shading_config": asdict(resolved_shading),
+        "git_commit": git_commit,
+        "git_dirty": git_dirty,
+        "environment": _get_environment_info(),
+        "pages": page_reports,
+    }
+
+    save_metrics_json(json_path = output_path.with_suffix(".json"), payload = payload)
+    if artifacts_dir is not None:
+        save_metrics_json(json_path = Path(artifacts_dir) / "metrics.json", payload = payload)
 
     return output_path
 
