@@ -113,6 +113,21 @@ def build_content_map(ink_map: np.ndarray, expand_px: int = DEFAULT_CONTENT_EXPA
     padded_x = np.pad(dilated_y, ((0, 0), (expand_px, expand_px)), mode = "constant", constant_values = False)
     return np.lib.stride_tricks.sliding_window_view(padded_x, window, axis = 1).any(axis = -1)
 
+def compute_content_box_pt(content_map: np.ndarray, dpi: int) -> list[float] | None:
+    if content_map.ndim != 2:
+        raise ValueError()
+    if dpi <= 0:
+        raise ValueError()
+    ys, xs = np.nonzero(content_map)
+    if ys.size == 0:
+        return None
+    px_to_pt = 72.0 / float(dpi)
+    x0_pt = round(float(int(xs.min())) * px_to_pt, 4)
+    y0_pt = round(float(int(ys.min())) * px_to_pt, 4)
+    x1_pt = round(float(int(xs.max()) + 1) * px_to_pt, 4)
+    y1_pt = round(float(int(ys.max()) + 1) * px_to_pt, 4)
+    return [x0_pt, y0_pt, x1_pt, y1_pt]
+
 def _enforce_plain_colorspaces(page: pymupdf.Page, image_xref: int | None) -> None:
     doc = page.parent
     if doc is None:
@@ -227,6 +242,7 @@ def build_pdf(output_path: str | Path, prompt: str, dpi: int = 150, delta: float
         "source_page_rotation_deg": None,
         "output_page_size_pt": out_size_pt,
         "output_page_rotation_deg": out_rot_deg,
+        "content_box_pt": None,
         "hybrid_y_offset_px": layout.y_offset_px,
         "in_bounds_copies": len(layout.copy_boxes),
         "intact_copies": len(layout.intact_boxes),
@@ -312,6 +328,11 @@ def inject_into_pdf(input_path: str | Path, output_path: str | Path, prompt: str
             output_size_pt = [round(float(out_page.rect.width), 2), round(float(out_page.rect.height), 2)]
             output_rot_deg = int(out_page.rotation)
 
+            background = rasterize_page_rgb(page = out_page, dpi = dpi)
+            ink_map = build_ink_map(background = background, ink_threshold = ink_threshold)
+            content_map = build_content_map(ink_map = ink_map, expand_px = content_expand_px)
+            content_box_pt = compute_content_box_pt(content_map = content_map, dpi = dpi)
+
             page_reports.append({
                 "page": page_index + 1,
                 "stamped": False,
@@ -319,6 +340,7 @@ def inject_into_pdf(input_path: str | Path, output_path: str | Path, prompt: str
                 "source_page_rotation_deg": source_rot_deg,
                 "output_page_size_pt": output_size_pt,
                 "output_page_rotation_deg": output_rot_deg,
+                "content_box_pt": content_box_pt,
             })
 
             if page_index not in target_pages:
@@ -334,9 +356,6 @@ def inject_into_pdf(input_path: str | Path, output_path: str | Path, prompt: str
             if not prompt or resolved_shading.strength == 0.0:
                 continue
 
-            background = rasterize_page_rgb(page = out_page, dpi = dpi)
-            ink_map = build_ink_map(background = background, ink_threshold = ink_threshold)
-            content_map = build_content_map(ink_map = ink_map, expand_px = content_expand_px)
             if placement_mode == "under":
                 keepout = ink_map
             else:

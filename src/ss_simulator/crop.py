@@ -39,8 +39,21 @@ def apply_screen_limit(image: np.ndarray,
         "viewport_box_px": [x0, y0, x0 + out_w, y0 + out_h],
     }
 
+def content_box_pt_to_px(content_box_pt: tuple[float, float, float, float] | list[float],
+                         dpi: float) -> tuple[int, int, int, int]:
+    if dpi <= 0 or len(content_box_pt) != 4:
+        raise ValueError()
+    scale = dpi / POINTS_PER_INCH
+    x0 = int(round(float(content_box_pt[0]) * scale))
+    y0 = int(round(float(content_box_pt[1]) * scale))
+    x1 = int(round(float(content_box_pt[2]) * scale))
+    y1 = int(round(float(content_box_pt[3]) * scale))
+    return (x0, y0, x1, y1)
+
 def apply_crop(image: np.ndarray, spec: CropSpec, dpi: float = 96.0,
                text_box_px: tuple[int, int, int, int] | None = None,
+               content_box_pt: tuple[float, float, float, float] | list[float] | None = None,
+               text_box_source: str | None = None,
                position: CropPosition | None = None, seed: int | None = None,
                viewer_margin_px: int = 0,
                viewer_bg_rgb: tuple[int, int, int] = DEFAULT_VIEWER_BG_RGB) -> tuple[np.ndarray, dict[str, object]]:
@@ -117,9 +130,23 @@ def apply_crop(image: np.ndarray, spec: CropSpec, dpi: float = 96.0,
         }
 
     if spec.name == "tight_text":
-        if text_box_px is None:
+        if content_box_pt is not None:
+            tx0, ty0, tx1, ty1 = content_box_pt_to_px(content_box_pt = content_box_pt, dpi = dpi)
+            recorded_box_pt: list[float] | None = [round(float(v), 4) for v in content_box_pt]
+            if text_box_source is not None:
+                resolved_source = text_box_source
+            else:
+                resolved_source = "generator_json"
+        elif text_box_px is not None:
+            tx0, ty0, tx1, ty1 = text_box_px
+            recorded_box_pt = None
+            if text_box_source is not None:
+                resolved_source = text_box_source
+            else:
+                resolved_source = "rendered_image"
+        else:
             raise ValueError()
-        tx0, ty0, tx1, ty1 = text_box_px
+
         pad_px = int(round(spec.padding_pt * dpi / POINTS_PER_INCH))
         x0 = max(0, tx0 - pad_px)
         y0 = max(0, ty0 - pad_px)
@@ -132,6 +159,9 @@ def apply_crop(image: np.ndarray, spec: CropSpec, dpi: float = 96.0,
             "position": resolved_pos,
             "padding_pt": spec.padding_pt,
             "padding_px": pad_px,
+            "content_box_source": resolved_source,
+            "content_box_pt": recorded_box_pt,
+            "content_box_px": [tx0, ty0, tx1, ty1],
             "box_px": [x0, y0, x1, y1],
         }
 

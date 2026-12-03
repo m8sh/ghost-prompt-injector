@@ -40,6 +40,31 @@ def load_generator_metadata(generator_json_path: str | Path | None) -> dict[str,
         "shading_config": data.get("shading_config"),
     }
 
+def load_page_content_boxes_pt(generator_json_path: str | Path | None) -> dict[int, list[float] | None]:
+    if generator_json_path is None:
+        return {}
+    path = Path(generator_json_path)
+    if not path.exists():
+        raise FileNotFoundError()
+    data = json.loads(path.read_text(encoding = "utf-8"))
+    boxes: dict[int, list[float] | None] = {}
+    pages = data.get("pages")
+    if isinstance(pages, list):
+        for idx, page_entry in enumerate(pages):
+            if not isinstance(page_entry, dict):
+                continue
+            page_num = page_entry.get("page")
+            if isinstance(page_num, int) and page_num >= 1:
+                page_idx = page_num - 1
+            else:
+                page_idx = idx
+            raw_box = page_entry.get("content_box_pt")
+            if isinstance(raw_box, list) and len(raw_box) == 4:
+                boxes[page_idx] = [float(v) for v in raw_box]
+            else:
+                boxes[page_idx] = None
+    return boxes
+
 def _fit_box(width_px: int, height_px: int, max_side: int) -> tuple[int, int]:
     longest = max(width_px, height_px)
     if longest <= max_side:

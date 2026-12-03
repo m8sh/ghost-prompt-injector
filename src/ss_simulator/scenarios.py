@@ -15,6 +15,7 @@ from src.ss_simulator.records import (
     compute_file_sha256,
     get_git_commit_hash,
     load_generator_metadata,
+    load_page_content_boxes_pt,
     save_record,
 )
 from src.ss_simulator.renderers import get_renderer
@@ -136,6 +137,24 @@ def _extract_text_box_px(rendered_rgb: np.ndarray) -> tuple[int, int, int, int] 
         return None
     return (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
 
+def _resolve_generator_json_path(pdf_path: Path, pdf_sha256: str,
+                                 generator_json_path: str | Path | None) -> Path | None:
+    if generator_json_path is not None:
+        return Path(generator_json_path)
+    sidecar = pdf_path.with_suffix(".json")
+    if not sidecar.exists():
+        return None
+    try:
+        data = json.loads(sidecar.read_text(encoding = "utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or "pages" not in data:
+        return None
+    recorded_sha = data.get("output_pdf_sha256")
+    if recorded_sha is not None and recorded_sha != pdf_sha256:
+        return None
+    return sidecar
+
 def run_stage1_screenshot(pdf_path: str | Path, output_dir: str | Path, page_index: int = 0,
                           dpi: float = DEFAULT_SNIP_DPI, subpixel_text: bool = True,
                           image_smoothing: bool = True,
@@ -199,8 +218,11 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
         cfg = ScenarioGridConfig()
 
     pdf_sha256 = compute_file_sha256(path = pdf_path)
+    resolved_gen_json = _resolve_generator_json_path(pdf_path = pdf_path, pdf_sha256 = pdf_sha256,
+                                                     generator_json_path = generator_json_path)
     commit_hash = get_git_commit_hash()
-    gen_meta = load_generator_metadata(generator_json_path = generator_json_path)
+    gen_meta = load_generator_metadata(generator_json_path = resolved_gen_json)
+    page_content_boxes_pt = load_page_content_boxes_pt(generator_json_path = resolved_gen_json)
     renderer = _build_renderer(cfg = cfg)
 
     page_count = _get_page_count(pdf_path = pdf_path)
@@ -210,8 +232,7 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
         page_indices = list(range(page_count))
 
     render_cache: dict[tuple[int, float, float, tuple[int, int] | None], RenderResult] = {}
-    text_box_cache: dict[tuple[int, float, float, tuple[int, int] | None], tuple[int, int, int,
-    int] | None] = {}
+    text_box_cache: dict[tuple[int, float, float, tuple[int, int] | None], tuple[int, int, int, int] | None] = {}
     outputs: list[tuple[Path, Path]] = []
 
     try:
@@ -245,6 +266,17 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                             else:
                                 viewer_margin_px = 0
 
+                            page_box_pt: list[float] | None = None
+                            tight_box_source: str | None = None
+                            if crop_name == "tight_text":
+                                if resolved_gen_json is not None and page_index in page_content_boxes_pt:
+                                    page_box_pt = page_content_boxes_pt[page_index]
+                                    if page_box_pt is None:
+                                        continue
+                                    tight_box_source = "generator_json"
+                                else:
+                                    tight_box_source = "rendered_image"
+
                             for pos in positions:
                                 if crop_name == "half_page" and pos == "random":
                                     seeds = cfg.seeds
@@ -269,6 +301,10 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                                 "image_smoothing": cfg.image_smoothing,
                                                 "renderer_version": renderer_version,
                                             }
+                                            if crop_name == "tight_text":
+                                                scenario_settings["content_box_source"] = tight_box_source
+                                                scenario_settings["content_box_pt"] = page_box_pt
+
                                             scenario_id = build_scenario_id(params = {
                                                 "page_index": page_index,
                                                 "renderer": renderer.name,
@@ -296,7 +332,7 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                             rendered = render_cache[cache_key]
 
                                             text_box_px: tuple[int, int, int, int] | None = None
-                                            if crop_name == "tight_text":
+                                            if crop_name == "tight_text" and page_box_pt is None:
                                                 if cache_key not in text_box_cache:
                                                     text_box_cache[cache_key] = _extract_text_box_px(
                                                         rendered_rgb = rendered.image)
@@ -307,7 +343,8 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                             themed, theme_info = apply_theme(image = rendered.image, theme = theme)
                                             cropped, crop_info = apply_crop(
                                                 image = themed, spec = spec, dpi = effective_dpi,
-                                                text_box_px = text_box_px, position = pos, seed = seed,
+                                                text_box_px = text_box_px, content_box_pt = page_box_pt,
+                                                text_box_source = tight_box_source, position = pos, seed = seed,
                                                 viewer_margin_px = viewer_margin_px,
                                                 viewer_bg_rgb = DEFAULT_VIEWER_BG_RGB)
                                             limited, screen_info = apply_screen_limit(image = cropped,
@@ -323,7 +360,7 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                                 screen_info = screen_info, scenario_id = scenario_id,
                                                 scenario_settings = scenario_settings,
                                                 image_size_px = (int(limited.shape[1]), int(limited.shape[0])),
-                                                generator_json_path = generator_json_path,
+                                                generator_json_path = resolved_gen_json,
                                                 generator_metadata = gen_meta, marker_word = marker_word,
                                                 simulator_commit = commit_hash)
                                             saved_json = save_record(record = record, json_path = json_path)
