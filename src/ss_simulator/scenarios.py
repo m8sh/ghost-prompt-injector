@@ -11,6 +11,7 @@ from src.generator.prompt_page import build_content_map, build_ink_map
 from src.ss_simulator.crop import DEFAULT_VIEWER_BG_RGB, apply_crop, apply_screen_limit
 from src.ss_simulator.encode import EncodeFormat, SubsamplingName, save_encoded
 from src.ss_simulator.records import (
+    DEFAULT_TARGET_MODELS,
     build_screenshot_record,
     compute_file_sha256,
     get_git_commit_hash,
@@ -54,6 +55,7 @@ class ScenarioGridConfig:
     pages: tuple[int, ...] | None = None
     skip_cached: bool = True
     allow_no_generator_json: bool = False
+    target_models: tuple[str, ...] = DEFAULT_TARGET_MODELS
 
 def build_scenario_id(params: dict[str, object]) -> str:
     canonical = json.dumps(params, sort_keys = True, separators = (",", ":"))
@@ -105,6 +107,11 @@ def load_grid_config(config_path: str | Path) -> ScenarioGridConfig:
     else:
         pages = None
 
+    if "target_models" in raw and raw["target_models"] is not None:
+        target_models = tuple(str(m) for m in raw["target_models"])
+    else:
+        target_models = defaults.target_models
+
     return ScenarioGridConfig(
         renderer = raw.get("renderer", defaults.renderer),
         subpixel_text = raw.get("subpixel_text", defaults.subpixel_text),
@@ -121,6 +128,7 @@ def load_grid_config(config_path: str | Path) -> ScenarioGridConfig:
         pages = pages,
         skip_cached = raw.get("skip_cached", defaults.skip_cached),
         allow_no_generator_json = bool(raw.get("allow_no_generator_json", defaults.allow_no_generator_json)),
+        target_models = target_models,
     )
 
 def _build_renderer(cfg: ScenarioGridConfig) -> PdfRenderer:
@@ -170,7 +178,8 @@ def run_stage1_screenshot(pdf_path: str | Path, output_dir: str | Path, page_ind
                           image_smoothing: bool = True,
                           generator_json_path: str | Path | None = None,
                           marker_word: str | None = None,
-                          allow_no_generator_json: bool = False) -> tuple[Path, Path]:
+                          allow_no_generator_json: bool = False,
+                          target_models: tuple[str, ...] | list[str] | None = None) -> tuple[Path, Path]:
     pdf_path = Path(pdf_path)
     output_dir = Path(output_dir)
     pdf_sha256 = compute_file_sha256(path = pdf_path)
@@ -221,7 +230,8 @@ def run_stage1_screenshot(pdf_path: str | Path, output_dir: str | Path, page_ind
                                      image_size_px = (int(limited.shape[1]), int(limited.shape[0])),
                                      generator_json_path = resolved_gen_json,
                                      generator_json_sha256 = gen_json_sha256,
-                                     marker_word = marker_word)
+                                     marker_word = marker_word,
+                                     target_models = target_models)
     json_path = save_record(record = record, json_path = output_dir / f"{stem}.json")
     return png_path, json_path
 
@@ -393,7 +403,8 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                                 generator_json_path = resolved_gen_json,
                                                 generator_json_sha256 = gen_json_sha256,
                                                 generator_metadata = gen_meta, marker_word = marker_word,
-                                                simulator_commit = commit_hash)
+                                                simulator_commit = commit_hash,
+                                                target_models = cfg.target_models)
                                             saved_json = save_record(record = record, json_path = json_path)
                                             outputs.append((saved_img, saved_json))
     finally:
