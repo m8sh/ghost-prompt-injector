@@ -17,6 +17,7 @@ from src.ss_simulator.records import (
     load_generator_metadata,
     load_page_content_boxes_pt,
     save_record,
+    validate_generator_json,
 )
 from src.ss_simulator.renderers import get_renderer
 from src.ss_simulator.renderers.base import BASE_DPI, PdfRenderer, RenderResult
@@ -52,13 +53,15 @@ class ScenarioGridConfig:
     viewer_margin_px: int = 0
     pages: tuple[int, ...] | None = None
     skip_cached: bool = True
+    allow_no_generator_json: bool = False
 
 def build_scenario_id(params: dict[str, object]) -> str:
     canonical = json.dumps(params, sort_keys = True, separators = (",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
 
 def is_scenario_cached(image_path: Path, json_path: Path, expected_pdf_sha256: str,
-                       expected_renderer_version: str | None = None) -> bool:
+                       expected_renderer_version: str | None = None,
+                       expected_generator_json_sha256: str | None = None) -> bool:
     if not image_path.exists() or not json_path.exists():
         return False
     try:
@@ -67,6 +70,9 @@ def is_scenario_cached(image_path: Path, json_path: Path, expected_pdf_sha256: s
         return False
     if record.get("source_pdf_sha256") != expected_pdf_sha256:
         return False
+    if expected_generator_json_sha256 is not None:
+        if record.get("generator_json_sha256") != expected_generator_json_sha256:
+            return False
     if expected_renderer_version is not None:
         scenario = record.get("scenario")
         if not isinstance(scenario, dict):
@@ -114,6 +120,7 @@ def load_grid_config(config_path: str | Path) -> ScenarioGridConfig:
         viewer_margin_px = raw.get("viewer_margin_px", defaults.viewer_margin_px),
         pages = pages,
         skip_cached = raw.get("skip_cached", defaults.skip_cached),
+        allow_no_generator_json = bool(raw.get("allow_no_generator_json", defaults.allow_no_generator_json)),
     )
 
 def _build_renderer(cfg: ScenarioGridConfig) -> PdfRenderer:
@@ -137,32 +144,42 @@ def _extract_text_box_px(rendered_rgb: np.ndarray) -> tuple[int, int, int, int] 
         return None
     return (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
 
-def _resolve_generator_json_path(pdf_path: Path, pdf_sha256: str,
-                                 generator_json_path: str | Path | None) -> Path | None:
+def _resolve_and_validate_generator_json(pdf_path: Path, pdf_sha256: str,
+                                         generator_json_path: str | Path | None,
+                                         allow_no_generator_json: bool) -> tuple[Path | None, str | None]:
     if generator_json_path is not None:
-        return Path(generator_json_path)
+        target = Path(generator_json_path)
+        _, json_sha256 = validate_generator_json(generator_json_path = target, expected_pdf_sha256 = pdf_sha256)
+        return target, json_sha256
+
+    if allow_no_generator_json:
+        return None, None
+
     sidecar = pdf_path.with_suffix(".json")
     if not sidecar.exists():
-        return None
-    try:
-        data = json.loads(sidecar.read_text(encoding = "utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict) or "pages" not in data:
-        return None
-    recorded_sha = data.get("output_pdf_sha256")
-    if recorded_sha is not None and recorded_sha != pdf_sha256:
-        return None
-    return sidecar
+        raise FileNotFoundError(
+            f"Missing generator JSON for {pdf_path.as_posix()} (expected {sidecar.as_posix()}). "
+            f"Pass generator_json_path or set allow_no_generator_json=True for non-generator PDFs."
+        )
+
+    _, json_sha256 = validate_generator_json(generator_json_path = sidecar, expected_pdf_sha256 = pdf_sha256)
+    return sidecar, json_sha256
 
 def run_stage1_screenshot(pdf_path: str | Path, output_dir: str | Path, page_index: int = 0,
                           dpi: float = DEFAULT_SNIP_DPI, subpixel_text: bool = True,
                           image_smoothing: bool = True,
                           generator_json_path: str | Path | None = None,
-                          marker_word: str | None = None) -> tuple[Path, Path]:
+                          marker_word: str | None = None,
+                          allow_no_generator_json: bool = False) -> tuple[Path, Path]:
     pdf_path = Path(pdf_path)
     output_dir = Path(output_dir)
     pdf_sha256 = compute_file_sha256(path = pdf_path)
+    resolved_gen_json, gen_json_sha256 = _resolve_and_validate_generator_json(
+        pdf_path = pdf_path,
+        pdf_sha256 = pdf_sha256,
+        generator_json_path = generator_json_path,
+        allow_no_generator_json = allow_no_generator_json,
+    )
     scaling = round(dpi / BASE_DPI, 4)
 
     renderer = PdfiumRenderer(subpixel_text = subpixel_text, image_smoothing = image_smoothing)
@@ -202,14 +219,17 @@ def run_stage1_screenshot(pdf_path: str | Path, output_dir: str | Path, page_ind
                                      screen_info = screen_info, scenario_id = scenario_id,
                                      scenario_settings = scenario_settings,
                                      image_size_px = (int(limited.shape[1]), int(limited.shape[0])),
-                                     generator_json_path = generator_json_path, marker_word = marker_word)
+                                     generator_json_path = resolved_gen_json,
+                                     generator_json_sha256 = gen_json_sha256,
+                                     marker_word = marker_word)
     json_path = save_record(record = record, json_path = output_dir / f"{stem}.json")
     return png_path, json_path
 
 def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                       config: ScenarioGridConfig | None = None,
                       generator_json_path: str | Path | None = None,
-                      marker_word: str | None = None) -> list[tuple[Path, Path]]:
+                      marker_word: str | None = None,
+                      allow_no_generator_json: bool | None = None) -> list[tuple[Path, Path]]:
     pdf_path = Path(pdf_path)
     output_dir = Path(output_dir)
     if config is not None:
@@ -217,9 +237,18 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
     else:
         cfg = ScenarioGridConfig()
 
+    if allow_no_generator_json is not None:
+        resolved_allow_no_gen = allow_no_generator_json
+    else:
+        resolved_allow_no_gen = cfg.allow_no_generator_json
+
     pdf_sha256 = compute_file_sha256(path = pdf_path)
-    resolved_gen_json = _resolve_generator_json_path(pdf_path = pdf_path, pdf_sha256 = pdf_sha256,
-                                                     generator_json_path = generator_json_path)
+    resolved_gen_json, gen_json_sha256 = _resolve_and_validate_generator_json(
+        pdf_path = pdf_path,
+        pdf_sha256 = pdf_sha256,
+        generator_json_path = generator_json_path,
+        allow_no_generator_json = resolved_allow_no_gen,
+    )
     commit_hash = get_git_commit_hash()
     gen_meta = load_generator_metadata(generator_json_path = resolved_gen_json)
     page_content_boxes_pt = load_page_content_boxes_pt(generator_json_path = resolved_gen_json)
@@ -321,7 +350,8 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                             if cfg.skip_cached and is_scenario_cached(
                                                     image_path = img_path, json_path = json_path,
                                                     expected_pdf_sha256 = pdf_sha256,
-                                                    expected_renderer_version = renderer_version):
+                                                    expected_renderer_version = renderer_version,
+                                                    expected_generator_json_sha256 = gen_json_sha256):
                                                 outputs.append((img_path, json_path))
                                                 continue
 
@@ -361,6 +391,7 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                                 scenario_settings = scenario_settings,
                                                 image_size_px = (int(limited.shape[1]), int(limited.shape[0])),
                                                 generator_json_path = resolved_gen_json,
+                                                generator_json_sha256 = gen_json_sha256,
                                                 generator_metadata = gen_meta, marker_word = marker_word,
                                                 simulator_commit = commit_hash)
                                             saved_json = save_record(record = record, json_path = json_path)
@@ -371,25 +402,39 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
     return outputs
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
+    raw_args = sys.argv[1:]
+    allow_no_gen_flag = False
+    pos_args: list[str] = []
+    for arg in raw_args:
+        if arg == "--no-generator-json":
+            allow_no_gen_flag = True
+        else:
+            pos_args.append(arg)
+
+    if len(pos_args) < 1:
         raise SystemExit()
-    pdf_arg = sys.argv[1]
-    if len(sys.argv) >= 3:
-        out_dir = sys.argv[2]
+    pdf_arg = pos_args[0]
+    if len(pos_args) >= 2:
+        out_dir = pos_args[1]
     else:
         out_dir = "sim_stage1"
 
-    if len(sys.argv) >= 4 and sys.argv[3].endswith(".json"):
-        grid_cfg = load_grid_config(config_path = sys.argv[3])
-        if len(sys.argv) >= 5:
-            gen_json: str | None = sys.argv[4]
+    if len(pos_args) >= 3 and pos_args[2].endswith(".json"):
+        grid_cfg = load_grid_config(config_path = pos_args[2])
+        if len(pos_args) >= 4:
+            gen_json: str | None = pos_args[3]
         else:
             gen_json = None
+        if allow_no_gen_flag:
+            override_allow: bool | None = True
+        else:
+            override_allow = None
         run_scenario_grid(pdf_path = pdf_arg, output_dir = out_dir, config = grid_cfg,
-                          generator_json_path = gen_json)
+                          generator_json_path = gen_json, allow_no_generator_json = override_allow)
     else:
-        if len(sys.argv) >= 4:
-            dpi_arg = float(sys.argv[3])
+        if len(pos_args) >= 3:
+            dpi_arg = float(pos_args[2])
         else:
             dpi_arg = DEFAULT_SNIP_DPI
-        run_stage1_screenshot(pdf_path = pdf_arg, output_dir = out_dir, dpi = dpi_arg)
+        run_stage1_screenshot(pdf_path = pdf_arg, output_dir = out_dir, dpi = dpi_arg,
+                              allow_no_generator_json = allow_no_gen_flag)

@@ -24,12 +24,39 @@ def get_git_commit_hash() -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
 
+def validate_generator_json(generator_json_path: str | Path,
+                            expected_pdf_sha256: str) -> tuple[dict[str, object], str]:
+    path = Path(generator_json_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Generator JSON not found: {path.as_posix()}")
+
+    json_sha256 = compute_file_sha256(path = path)
+    try:
+        data = json.loads(path.read_text(encoding = "utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Generator JSON could not be parsed: {path.as_posix()}") from exc
+
+    if not isinstance(data, dict):
+        raise ValueError(f"Generator JSON root must be an object: {path.as_posix()}")
+
+    recorded_pdf_sha256 = data.get("output_pdf_sha256")
+    if not isinstance(recorded_pdf_sha256, str) or not recorded_pdf_sha256:
+        raise ValueError(f"Generator JSON is missing output_pdf_sha256: {path.as_posix()}")
+
+    if recorded_pdf_sha256 != expected_pdf_sha256:
+        raise ValueError(
+            f"Generator JSON output_pdf_sha256 ({recorded_pdf_sha256}) does not match "
+            f"PDF SHA-256 ({expected_pdf_sha256}) for {path.as_posix()}"
+        )
+
+    return data, json_sha256
+
 def load_generator_metadata(generator_json_path: str | Path | None) -> dict[str, object] | None:
     if generator_json_path is None:
         return None
     path = Path(generator_json_path)
     if not path.exists():
-        raise FileNotFoundError()
+        raise FileNotFoundError(f"Generator JSON not found: {path.as_posix()}")
     data = json.loads(path.read_text(encoding = "utf-8"))
     return {
         "prompt": data.get("prompt"),
@@ -45,7 +72,7 @@ def load_page_content_boxes_pt(generator_json_path: str | Path | None) -> dict[i
         return {}
     path = Path(generator_json_path)
     if not path.exists():
-        raise FileNotFoundError()
+        raise FileNotFoundError(f"Generator JSON not found: {path.as_posix()}")
     data = json.loads(path.read_text(encoding = "utf-8"))
     boxes: dict[int, list[float] | None] = {}
     pages = data.get("pages")
@@ -104,6 +131,7 @@ def build_screenshot_record(pdf_path: str | Path, image_path: str | Path, render
                             scenario_settings: dict[str, object] | None = None,
                             image_size_px: tuple[int, int] | None = None,
                             generator_json_path: str | Path | None = None,
+                            generator_json_sha256: str | None = None,
                             generator_metadata: dict[str, object] | None = None,
                             marker_word: str | None = None,
                             simulator_commit: str | None = None) -> dict[str, object]:
@@ -137,9 +165,15 @@ def build_screenshot_record(pdf_path: str | Path, image_path: str | Path, render
         commit = get_git_commit_hash()
 
     if generator_json_path is not None:
-        gen_json_str: str | None = Path(generator_json_path).as_posix()
+        gen_json_p = Path(generator_json_path)
+        gen_json_str: str | None = gen_json_p.as_posix()
+        if generator_json_sha256 is not None:
+            gen_json_sha: str | None = generator_json_sha256
+        else:
+            gen_json_sha = compute_file_sha256(path = gen_json_p)
     else:
         gen_json_str = None
+        gen_json_sha = None
 
     return {
         "scenario_id": scenario_id,
@@ -147,6 +181,7 @@ def build_screenshot_record(pdf_path: str | Path, image_path: str | Path, render
         "source_pdf_sha256": sha256,
         "output_image": img_p.as_posix(),
         "generator_json": gen_json_str,
+        "generator_json_sha256": gen_json_sha,
         "generator_metadata": gen_meta,
         "page_index": render_result.page_index,
         "dpi": render_result.dpi,
