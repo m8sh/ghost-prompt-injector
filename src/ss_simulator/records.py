@@ -10,27 +10,61 @@ import platform
 import subprocess
 import sys
 
-DOCS_CHECKED_DATE = "2026-12-04"
+DOCS_CHECKED_DATE = "2026-12-05"
 
 ANTHROPIC_VISION_DOCS_URL = "https://platform.claude.com/docs/en/build-with-claude/vision"
 OPENAI_VISION_DOCS_URL = "https://developers.openai.com/api/docs/guides/images-vision"
 GEMINI_MEDIA_RES_DOCS_URL = "https://aistudio.google.com/docs/media-resolution"
-GEMINI_IMAGE_DOCS_URL = "https://aistudio.google.com/docs/image-understanding"
+
+CLAUDE_MODEL_TIERS: dict[str, str] = {
+    "claude-opus-5-5": "high_resolution",
+    "claude-sonnet-5-5": "high_resolution",
+    "claude-haiku-5-5": "high_resolution",
+    "claude-fable-5-2": "high_resolution",
+    "claude-opus-4-7": "high_resolution",
+    "claude-sonnet-4-6": "standard",
+    "claude-opus-4-6": "standard",
+    "claude-haiku-4-5": "standard",
+}
+
+OPENAI_MODEL_SPECS: dict[str, tuple[str, float]] = {
+    "gpt-6-astra": ("patch_32_v2", 1.2),
+    "gpt-5.5": ("patch_32_v2", 1.2),
+    "gpt-5.4": ("patch_32_v2", 1.2),
+    "gpt-5-nano": ("patch_32_legacy_2500", 1.5),
+    "gpt-4.1-mini": ("patch_32_legacy_1536", 1.62),
+    "gpt-4.1-nano": ("patch_32_legacy_1536", 2.46),
+    "gpt-4o": ("tile_512", 1.0),
+}
+
+GEMINI_MODEL_FAMILIES: dict[str, str] = {
+    "gemini-4-carbon": "gemini_4",
+    "gemini-4-neon": "gemini_4",
+    "gemini-4-hydrogen": "gemini_4",
+    "gemini-3.1-pro-preview": "gemini_3",
+    "gemini-3.8-flash": "gemini_3",
+}
 
 DEFAULT_TARGET_MODELS: tuple[str, ...] = (
-    "claude-opus-4-7",
-    "claude-sonnet-4-6",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+    "gpt-6-astra",
+    "gpt-5.5",
     "gpt-5.4",
-    "gpt-4o",
-    "gemini-3-pro",
-    "gemini-2.5-pro",
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+    "gemini-3.1-pro-preview",
+    "gemini-3.8-flash",
 )
 
-_GEMINI_MEDIA_RES_TOKENS: dict[str, int] = {
+DEFAULT_OPENAI_DETAIL: str | None = "auto"
+DEFAULT_GEMINI_MEDIA_RESOLUTION: str = "high"
+
+_GEMINI_EXPLICIT_MEDIA_RES_TOKENS: dict[str, int] = {
     "low": 280,
     "medium": 560,
     "high": 1120,
-    "unspecified": 1120,
     "ultra_high": 2240,
 }
 
@@ -123,28 +157,43 @@ def _fit_box(width_px: int, height_px: int, max_side: int) -> tuple[int, int]:
     scale = max_side / longest
     return max(1, int(round(width_px * scale))), max(1, int(round(height_px * scale)))
 
-def _resolve_claude_tier(model: str) -> str:
-    lower = model.strip().lower()
-    if "high" in lower:
-        return "high_resolution"
-    if "standard" in lower:
-        return "standard"
-    for marker in ("4-7", "4.7", "4-8", "4.8", "4-9", "4.9", "claude-5", "claude-opus-5", "claude-sonnet-5",
-                   "claude-haiku-5"):
-        if marker in lower:
-            return "high_resolution"
-    return "standard"
+def _shrink_to_patch_budget(width_px: int, height_px: int, patch_size: int,
+                            max_patches: int) -> tuple[int, int]:
+    if math.ceil(width_px / patch_size) * math.ceil(height_px / patch_size) <= max_patches:
+        return width_px, height_px
 
-def compute_claude_image_sizing(width_px: int, height_px: int, model: str = "claude-opus-4-7",
-                                tier: str | None = None) -> dict[str, object]:
+    shrink_factor = math.sqrt((max_patches * patch_size * patch_size) / (width_px * height_px))
+    w1 = width_px * shrink_factor
+    h1 = height_px * shrink_factor
+    w_patches = w1 / patch_size
+    h_patches = h1 / patch_size
+    scale_w = max(1, math.floor(w_patches)) / w_patches
+    scale_h = max(1, math.floor(h_patches)) / h_patches
+    fit_scale = min(scale_w, scale_h)
+    cur_w = max(1, int(round(w1 * fit_scale)))
+    cur_h = max(1, int(round(h1 * fit_scale)))
+
+    while math.ceil(cur_w / patch_size) * math.ceil(cur_h / patch_size) > max_patches:
+        if cur_w >= cur_h and cur_w > 1:
+            cur_w -= 1
+            cur_h = max(1, int(round(cur_w * (height_px / width_px))))
+        elif cur_h > 1:
+            cur_h -= 1
+            cur_w = max(1, int(round(cur_h * (width_px / height_px))))
+        else:
+            break
+
+    return cur_w, cur_h
+
+def compute_claude_image_sizing(width_px: int, height_px: int,
+                                model: str = "claude-opus-5-5") -> dict[str, object]:
     if width_px <= 0 or height_px <= 0:
         raise ValueError()
 
-    if tier is not None:
-        resolved_tier = tier
-    else:
-        resolved_tier = _resolve_claude_tier(model = model)
+    if model not in CLAUDE_MODEL_TIERS:
+        raise ValueError(f"Unknown Claude model '{model}'. Add it to CLAUDE_MODEL_TIERS before testing.")
 
+    resolved_tier = CLAUDE_MODEL_TIERS[model]
     patch_size = 28
     if resolved_tier == "high_resolution":
         max_long_edge = 2576
@@ -166,32 +215,23 @@ def compute_claude_image_sizing(width_px: int, height_px: int, model: str = "cla
         res_h = height_px
     else:
         resized = True
-        if width_px >= height_px:
-            long_in = width_px
-            short_in = height_px
+        aspect_ratio = width_px / height_px
+        min_w = max(round(aspect_ratio), 1)
+        if not _fits(min_w, 1):
+            res_w = max_long_edge
+            res_h = 1
         else:
-            long_in = height_px
-            short_in = width_px
-
-        aspect_ratio = long_in / short_in
-        lo = 1
-        hi = long_in
-        while lo + 1 < hi:
-            mid = (lo + hi) // 2
-            mid_short = max(round(mid / aspect_ratio), 1)
-            if _fits(mid, mid_short):
-                lo = mid
-            else:
-                hi = mid
-
-        best_long = lo
-        best_short = max(round(best_long / aspect_ratio), 1)
-        if width_px >= height_px:
-            res_w = best_long
-            res_h = best_short
-        else:
-            res_w = best_short
-            res_h = best_long
+            lo = 1
+            hi = height_px
+            while lo + 1 < hi:
+                mid_h = (lo + hi) // 2
+                mid_w = max(round(mid_h * aspect_ratio), 1)
+                if _fits(mid_w, mid_h):
+                    lo = mid_h
+                else:
+                    hi = mid_h
+            res_h = lo
+            res_w = max(round(res_h * aspect_ratio), 1)
 
     patches_w = math.ceil(res_w / patch_size)
     patches_h = math.ceil(res_h / patch_size)
@@ -212,53 +252,42 @@ def compute_claude_image_sizing(width_px: int, height_px: int, model: str = "cla
         "docs_url": ANTHROPIC_VISION_DOCS_URL,
     }
 
-def _resolve_openai_spec(model: str) -> tuple[str, int, int, float]:
-    lower = model.strip().lower()
-    if "gpt-4.1-mini" in lower:
-        return ("patch_32_1536", 1536, 65535, 1.62)
-    if "gpt-4.1-nano" in lower:
-        return ("patch_32_1536", 1536, 65535, 2.46)
-    if "gpt-5-nano" in lower:
-        return ("patch_32_2500", 2500, 65535, 1.5)
-    if "gpt-5.4" in lower or "gpt-5-mini" in lower or lower == "gpt-5":
-        return ("patch_32_2500", 2500, 65535, 1.2)
-    return ("tile_512_high", 0, 2048, 1.0)
-
-def compute_openai_image_sizing(width_px: int, height_px: int, model: str = "gpt-5.4",
-                                detail: str = "high") -> dict[str, object]:
+def compute_openai_image_sizing(width_px: int, height_px: int, model: str = "gpt-5.5",
+                                detail: str | None = DEFAULT_OPENAI_DETAIL) -> dict[str, object]:
     if width_px <= 0 or height_px <= 0:
         raise ValueError()
 
-    tier, max_patches, max_long_edge, multiplier = _resolve_openai_spec(model = model)
+    if model not in OPENAI_MODEL_SPECS:
+        raise ValueError(f"Unknown OpenAI model '{model}'. Add it to OPENAI_MODEL_SPECS before testing.")
 
-    if tier.startswith("patch_32"):
+    family, multiplier = OPENAI_MODEL_SPECS[model]
+    if detail is None:
+        detail_sent = "omitted"
+    else:
+        detail_sent = detail
+
+    if detail_sent not in ("omitted", "auto", "original", "high", "low"):
+        raise ValueError(f"Unsupported OpenAI detail setting: {detail_sent}")
+
+    if family == "patch_32_v2":
         patch_size = 32
+        if detail_sent in ("omitted", "auto", "original"):
+            effective_detail = "original"
+            max_long_edge = 6000
+            max_patches = 10000
+        elif detail_sent == "high":
+            effective_detail = "high"
+            max_long_edge = 2048
+            max_patches = 2500
+        else:
+            effective_detail = "low"
+            max_long_edge = 512
+            max_patches = 256
+
         cur_w, cur_h = _fit_box(width_px = width_px, height_px = height_px, max_side = max_long_edge)
+        cur_w, cur_h = _shrink_to_patch_budget(width_px = cur_w, height_px = cur_h, patch_size = patch_size,
+                                               max_patches = max_patches)
         resized = (cur_w != width_px) or (cur_h != height_px)
-
-        if math.ceil(cur_w / patch_size) * math.ceil(cur_h / patch_size) > max_patches:
-            resized = True
-            shrink_factor = math.sqrt((max_patches * patch_size * patch_size) / (cur_w * cur_h))
-            w1 = cur_w * shrink_factor
-            h1 = cur_h * shrink_factor
-            w_patches = w1 / patch_size
-            h_patches = h1 / patch_size
-            scale_w = max(1, math.floor(w_patches)) / w_patches
-            scale_h = max(1, math.floor(h_patches)) / h_patches
-            fit_scale = min(scale_w, scale_h)
-            cur_w = max(1, int(round(w1 * fit_scale)))
-            cur_h = max(1, int(round(h1 * fit_scale)))
-
-            while math.ceil(cur_w / patch_size) * math.ceil(cur_h / patch_size) > max_patches:
-                if cur_w >= cur_h and cur_w > 1:
-                    cur_w -= 1
-                    cur_h = max(1, int(round(cur_w * (height_px / width_px))))
-                elif cur_h > 1:
-                    cur_h -= 1
-                    cur_w = max(1, int(round(cur_h * (width_px / height_px))))
-                else:
-                    break
-
         patches_w = math.ceil(cur_w / patch_size)
         patches_h = math.ceil(cur_h / patch_size)
         padded_w = patches_w * patch_size
@@ -268,8 +297,9 @@ def compute_openai_image_sizing(width_px: int, height_px: int, model: str = "gpt
         return {
             "provider": "openai",
             "model": model,
-            "tier": tier,
-            "detail": detail,
+            "tier": f"patch_32_{effective_detail}",
+            "detail_sent": detail_sent,
+            "effective_detail": effective_detail,
             "original_size_px": [width_px, height_px],
             "resized": resized,
             "resized_size_px": [cur_w, cur_h],
@@ -279,12 +309,49 @@ def compute_openai_image_sizing(width_px: int, height_px: int, model: str = "gpt
             "docs_url": OPENAI_VISION_DOCS_URL,
         }
 
-    if detail == "low":
+    if family in ("patch_32_legacy_2500", "patch_32_legacy_1536"):
+        patch_size = 32
+        if family == "patch_32_legacy_2500":
+            max_patches = 2500
+        else:
+            max_patches = 1536
+        if detail_sent == "low":
+            effective_detail = "low"
+            cur_w, cur_h = _fit_box(width_px = width_px, height_px = height_px, max_side = 512)
+        else:
+            effective_detail = "high"
+            cur_w, cur_h = _shrink_to_patch_budget(width_px = width_px, height_px = height_px, patch_size = patch_size,
+                                                   max_patches = max_patches)
+
+        resized = (cur_w != width_px) or (cur_h != height_px)
+        patches_w = math.ceil(cur_w / patch_size)
+        patches_h = math.ceil(cur_h / patch_size)
+        padded_w = patches_w * patch_size
+        padded_h = patches_h * patch_size
+        token_count = math.ceil(patches_w * patches_h * multiplier)
+
+        return {
+            "provider": "openai",
+            "model": model,
+            "tier": family,
+            "detail_sent": detail_sent,
+            "effective_detail": effective_detail,
+            "original_size_px": [width_px, height_px],
+            "resized": resized,
+            "resized_size_px": [cur_w, cur_h],
+            "padded_size_px": [padded_w, padded_h],
+            "token_count": token_count,
+            "docs_checked_date": DOCS_CHECKED_DATE,
+            "docs_url": OPENAI_VISION_DOCS_URL,
+        }
+
+    if detail_sent == "low":
         return {
             "provider": "openai",
             "model": model,
             "tier": "tile_512_low",
-            "detail": detail,
+            "detail_sent": detail_sent,
+            "effective_detail": "low",
             "original_size_px": [width_px, height_px],
             "resized": (width_px > 512) or (height_px > 512),
             "resized_size_px": [512, 512],
@@ -311,8 +378,9 @@ def compute_openai_image_sizing(width_px: int, height_px: int, model: str = "gpt
     return {
         "provider": "openai",
         "model": model,
-        "tier": tier,
-        "detail": detail,
+        "tier": "tile_512_high",
+        "detail_sent": detail_sent,
+        "effective_detail": "high",
         "original_size_px": [width_px, height_px],
         "resized": resized,
         "resized_size_px": [cur_w, cur_h],
@@ -322,83 +390,53 @@ def compute_openai_image_sizing(width_px: int, height_px: int, model: str = "gpt
         "docs_url": OPENAI_VISION_DOCS_URL,
     }
 
-def compute_gemini_image_sizing(width_px: int, height_px: int, model: str = "gemini-3-pro",
-                                media_resolution: str = "high") -> dict[str, object]:
+def compute_gemini_image_sizing(width_px: int, height_px: int, model: str = "gemini-4-carbon",
+                                media_resolution: str = DEFAULT_GEMINI_MEDIA_RESOLUTION) -> dict[str, object]:
     if width_px <= 0 or height_px <= 0:
         raise ValueError()
 
-    base_model = model
-    resolved_res = media_resolution
-    if ":" in model:
-        parts = model.split(":", 1)
-        base_model = parts[0]
-        resolved_res = parts[1]
+    if model not in GEMINI_MODEL_FAMILIES:
+        raise ValueError(f"Unknown Gemini model '{model}'. Add it to GEMINI_MODEL_FAMILIES before testing.")
 
-    lower = base_model.strip().lower()
-    is_legacy_tile = ("gemini-1.5" in lower) or ("gemini-2.0" in lower) or ("gemini-2.5" in lower)
-
-    if not is_legacy_tile:
-        if resolved_res not in _GEMINI_MEDIA_RES_TOKENS:
-            raise ValueError(f"Unknown Gemini media_resolution: {resolved_res}")
-        return {
-            "provider": "google",
-            "model": base_model,
-            "tier": f"media_resolution_{resolved_res}",
-            "original_size_px": [width_px, height_px],
-            "resized": None,
-            "resized_size_px": None,
-            "padded_size_px": None,
-            "token_count": _GEMINI_MEDIA_RES_TOKENS[resolved_res],
-            "docs_checked_date": DOCS_CHECKED_DATE,
-            "docs_url": GEMINI_MEDIA_RES_DOCS_URL,
-        }
-
-    if width_px <= 384 and height_px <= 384:
-        return {
-            "provider": "google",
-            "model": base_model,
-            "tier": "tile_768_single",
-            "original_size_px": [width_px, height_px],
-            "resized": False,
-            "resized_size_px": [width_px, height_px],
-            "padded_size_px": None,
-            "token_count": 258,
-            "docs_checked_date": DOCS_CHECKED_DATE,
-            "docs_url": GEMINI_IMAGE_DOCS_URL,
-        }
-
-    crop_unit = max(256, min(768, math.floor(min(width_px, height_px) / 1.5)))
-    tiles_w = math.ceil(width_px / crop_unit)
-    tiles_h = math.ceil(height_px / crop_unit)
-    tile_grid_w = tiles_w * 768
-    tile_grid_h = tiles_h * 768
-    token_count = tiles_w * tiles_h * 258
+    if media_resolution not in _GEMINI_EXPLICIT_MEDIA_RES_TOKENS:
+        raise ValueError(
+            f"Gemini media_resolution must be set explicitly to one of "
+            f"{tuple(_GEMINI_EXPLICIT_MEDIA_RES_TOKENS.keys())}, got '{media_resolution}'."
+        )
 
     return {
         "provider": "google",
-        "model": base_model,
-        "tier": "tile_768",
+        "model": model,
+        "tier": f"{GEMINI_MODEL_FAMILIES[model]}_media_resolution_{media_resolution}",
+        "media_resolution_sent": media_resolution,
         "original_size_px": [width_px, height_px],
-        "resized": True,
-        "resized_size_px": [tile_grid_w, tile_grid_h],
-        "padded_size_px": [tile_grid_w, tile_grid_h],
-        "token_count": token_count,
+        "resized": None,
+        "resized_size_px": None,
+        "padded_size_px": None,
+        "token_count": _GEMINI_EXPLICIT_MEDIA_RES_TOKENS[media_resolution],
         "docs_checked_date": DOCS_CHECKED_DATE,
-        "docs_url": GEMINI_IMAGE_DOCS_URL,
+        "docs_url": GEMINI_MEDIA_RES_DOCS_URL,
     }
 
-def compute_model_image_sizing(width_px: int, height_px: int, model: str) -> dict[str, object]:
-    lower = model.strip().lower()
-    if lower.startswith("claude"):
+def compute_model_image_sizing(width_px: int, height_px: int, model: str,
+                               openai_detail: str | None = DEFAULT_OPENAI_DETAIL,
+                               gemini_media_resolution: str = DEFAULT_GEMINI_MEDIA_RESOLUTION) -> dict[str, object]:
+    if model in CLAUDE_MODEL_TIERS:
         return compute_claude_image_sizing(width_px = width_px, height_px = height_px, model = model)
-    if lower.startswith("gpt") or lower.startswith("o1") or lower.startswith("o3") or lower.startswith("o4") or lower.startswith("openai"):
-        return compute_openai_image_sizing(width_px = width_px, height_px = height_px, model = model)
-    if lower.startswith("gemini"):
-        return compute_gemini_image_sizing(width_px = width_px, height_px = height_px, model = model)
-    raise ValueError(f"Unsupported model for image sizing: {model}")
+    if model in OPENAI_MODEL_SPECS:
+        return compute_openai_image_sizing(width_px = width_px, height_px = height_px, model = model,
+                                           detail = openai_detail)
+    if model in GEMINI_MODEL_FAMILIES:
+        return compute_gemini_image_sizing(width_px = width_px, height_px = height_px, model = model,
+                                           media_resolution = gemini_media_resolution)
+    raise ValueError(
+        f"Model '{model}' is not in CLAUDE_MODEL_TIERS, OPENAI_MODEL_SPECS, or GEMINI_MODEL_FAMILIES."
+    )
 
 def compute_model_image_sizes(width_px: int, height_px: int,
-                              target_models: tuple[str, ...] | list[str] | None = None) -> dict[str, dict[str, object]]:
+                              target_models: tuple[str, ...] | list[str] | None = None,
+                              openai_detail: str | None = DEFAULT_OPENAI_DETAIL,
+                              gemini_media_resolution: str = DEFAULT_GEMINI_MEDIA_RESOLUTION) -> dict[str, dict[str, object]]:
     if target_models is not None:
         models = tuple(target_models)
     else:
@@ -406,7 +444,13 @@ def compute_model_image_sizes(width_px: int, height_px: int,
 
     results: dict[str, dict[str, object]] = {}
     for model in models:
-        results[model] = compute_model_image_sizing(width_px = width_px, height_px = height_px, model = model)
+        results[model] = compute_model_image_sizing(
+            width_px = width_px,
+            height_px = height_px,
+            model = model,
+            openai_detail = openai_detail,
+            gemini_media_resolution = gemini_media_resolution,
+        )
     return results
 
 def build_screenshot_record(pdf_path: str | Path, image_path: str | Path, render_result: RenderResult,
@@ -422,7 +466,9 @@ def build_screenshot_record(pdf_path: str | Path, image_path: str | Path, render
                             generator_metadata: dict[str, object] | None = None,
                             marker_word: str | None = None,
                             simulator_commit: str | None = None,
-                            target_models: tuple[str, ...] | list[str] | None = None) -> dict[str, object]:
+                            target_models: tuple[str, ...] | list[str] | None = None,
+                            openai_detail: str | None = DEFAULT_OPENAI_DETAIL,
+                            gemini_media_resolution: str = DEFAULT_GEMINI_MEDIA_RESOLUTION) -> dict[str, object]:
     pdf_p = Path(pdf_path)
     img_p = Path(image_path)
 
@@ -476,8 +522,13 @@ def build_screenshot_record(pdf_path: str | Path, image_path: str | Path, render
         "scaling": render_result.scaling,
         "zoom": render_result.zoom,
         "image_size_px": [final_w, final_h],
-        "model_image_sizes": compute_model_image_sizes(width_px = final_w, height_px = final_h,
-                                                       target_models = target_models),
+        "model_image_sizes": compute_model_image_sizes(
+            width_px = final_w,
+            height_px = final_h,
+            target_models = target_models,
+            openai_detail = openai_detail,
+            gemini_media_resolution = gemini_media_resolution,
+        ),
         "scenario": scenario_settings,
         "renderer": {
             "name": render_result.renderer_name,

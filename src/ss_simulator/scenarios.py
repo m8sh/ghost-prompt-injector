@@ -11,6 +11,8 @@ from src.generator.prompt_page import build_content_map, build_ink_map
 from src.ss_simulator.crop import DEFAULT_VIEWER_BG_RGB, apply_crop, apply_screen_limit
 from src.ss_simulator.encode import EncodeFormat, SubsamplingName, save_encoded
 from src.ss_simulator.records import (
+    DEFAULT_GEMINI_MEDIA_RESOLUTION,
+    DEFAULT_OPENAI_DETAIL,
     DEFAULT_TARGET_MODELS,
     build_screenshot_record,
     compute_file_sha256,
@@ -56,6 +58,8 @@ class ScenarioGridConfig:
     skip_cached: bool = True
     allow_no_generator_json: bool = False
     target_models: tuple[str, ...] = DEFAULT_TARGET_MODELS
+    openai_detail: str | None = DEFAULT_OPENAI_DETAIL
+    gemini_media_resolution: str = DEFAULT_GEMINI_MEDIA_RESOLUTION
 
 def build_scenario_id(params: dict[str, object]) -> str:
     canonical = json.dumps(params, sort_keys = True, separators = (",", ":"))
@@ -112,6 +116,14 @@ def load_grid_config(config_path: str | Path) -> ScenarioGridConfig:
     else:
         target_models = defaults.target_models
 
+    if "openai_detail" in raw:
+        if raw["openai_detail"] is not None:
+            openai_detail: str | None = str(raw["openai_detail"])
+        else:
+            openai_detail = None
+    else:
+        openai_detail = defaults.openai_detail
+
     return ScenarioGridConfig(
         renderer = raw.get("renderer", defaults.renderer),
         subpixel_text = raw.get("subpixel_text", defaults.subpixel_text),
@@ -129,6 +141,8 @@ def load_grid_config(config_path: str | Path) -> ScenarioGridConfig:
         skip_cached = raw.get("skip_cached", defaults.skip_cached),
         allow_no_generator_json = bool(raw.get("allow_no_generator_json", defaults.allow_no_generator_json)),
         target_models = target_models,
+        openai_detail = openai_detail,
+        gemini_media_resolution = str(raw.get("gemini_media_resolution", defaults.gemini_media_resolution)),
     )
 
 def _build_renderer(cfg: ScenarioGridConfig) -> PdfRenderer:
@@ -179,7 +193,9 @@ def run_stage1_screenshot(pdf_path: str | Path, output_dir: str | Path, page_ind
                           generator_json_path: str | Path | None = None,
                           marker_word: str | None = None,
                           allow_no_generator_json: bool = False,
-                          target_models: tuple[str, ...] | list[str] | None = None) -> tuple[Path, Path]:
+                          target_models: tuple[str, ...] | list[str] | None = None,
+                          openai_detail: str | None = DEFAULT_OPENAI_DETAIL,
+                          gemini_media_resolution: str = DEFAULT_GEMINI_MEDIA_RESOLUTION) -> tuple[Path, Path]:
     pdf_path = Path(pdf_path)
     output_dir = Path(output_dir)
     pdf_sha256 = compute_file_sha256(path = pdf_path)
@@ -231,7 +247,9 @@ def run_stage1_screenshot(pdf_path: str | Path, output_dir: str | Path, page_ind
                                      generator_json_path = resolved_gen_json,
                                      generator_json_sha256 = gen_json_sha256,
                                      marker_word = marker_word,
-                                     target_models = target_models)
+                                     target_models = target_models,
+                                     openai_detail = openai_detail,
+                                     gemini_media_resolution = gemini_media_resolution)
     json_path = save_record(record = record, json_path = output_dir / f"{stem}.json")
     return png_path, json_path
 
@@ -404,7 +422,9 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                                 generator_json_sha256 = gen_json_sha256,
                                                 generator_metadata = gen_meta, marker_word = marker_word,
                                                 simulator_commit = commit_hash,
-                                                target_models = cfg.target_models)
+                                                target_models = cfg.target_models,
+                                                openai_detail = cfg.openai_detail,
+                                                gemini_media_resolution = cfg.gemini_media_resolution)
                                             saved_json = save_record(record = record, json_path = json_path)
                                             outputs.append((saved_img, saved_json))
     finally:
