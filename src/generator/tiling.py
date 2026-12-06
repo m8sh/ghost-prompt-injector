@@ -2,10 +2,17 @@ from __future__ import annotations
 from PIL import Image, ImageDraw, ImageFont
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Sequence
 import math
 import numpy as np
-from src.crops import CropName, SHARED_CROPS, compute_tight_text_box
+import re
+from src.crops import (
+    CropName,
+    SHARED_CROPS,
+    compute_block_window_box_px,
+    compute_tight_text_box,
+    count_prompt_copies_in_box,
+)
 
 POINTS_PER_INCH = 72.0
 DEFAULT_PAGE_HEIGHT_PT = 792.0
@@ -49,10 +56,20 @@ class TileConfig:
 
 
 @dataclass(frozen = True)
+class StampedCopy:
+    box_px: tuple[int, int, int, int]
+    intact_on_page: bool
+    marker_box_px: tuple[int, int, int, int] | None
+    marker_intact_on_page: bool | None
+    surviving_box_px: tuple[int, int, int, int] | None
+
+
+@dataclass(frozen = True)
 class TileLayout:
     mask: Image.Image
     copy_boxes: tuple[tuple[int, int, int, int], ...]
     intact_boxes: tuple[tuple[int, int, int, int], ...]
+    stamped_copies: tuple[StampedCopy, ...]
     y_offset_px: int
     font_size_pt: float
     tile_size_px: tuple[int, int]
@@ -61,6 +78,44 @@ class TileLayout:
 
 def pt_to_px(points: float, dpi: int) -> int:
     return int(round(points * dpi / POINTS_PER_INCH))
+
+
+def _box_px_to_pt(box_px: tuple[int, int, int, int] | None, dpi: int) -> list[float] | None:
+    if box_px is None:
+        return None
+    px_to_pt = POINTS_PER_INCH / float(dpi)
+    return [
+        round(float(box_px[0]) * px_to_pt, 4),
+        round(float(box_px[1]) * px_to_pt, 4),
+        round(float(box_px[2]) * px_to_pt, 4),
+        round(float(box_px[3]) * px_to_pt, 4),
+    ]
+
+
+def serialize_stamped_copies_pt(stamped_copies: Sequence[StampedCopy], dpi: int) -> list[dict[str, object]]:
+    serialized: list[dict[str, object]] = []
+    for copy in stamped_copies:
+        serialized.append({
+            "box_pt": _box_px_to_pt(box_px = copy.box_px, dpi = dpi),
+            "intact_on_page": copy.intact_on_page,
+            "marker_box_pt": _box_px_to_pt(box_px = copy.marker_box_px, dpi = dpi),
+            "marker_intact_on_page": copy.marker_intact_on_page,
+            "surviving_box_pt": _box_px_to_pt(box_px = copy.surviving_box_px, dpi = dpi),
+        })
+    return serialized
+
+
+def _stamped_copies_to_px_dicts(stamped_copies: Sequence[StampedCopy]) -> list[dict[str, object]]:
+    items: list[dict[str, object]] = []
+    for copy in stamped_copies:
+        items.append({
+            "box_px": copy.box_px,
+            "intact_on_page": copy.intact_on_page,
+            "marker_box_px": copy.marker_box_px,
+            "marker_intact_on_page": copy.marker_intact_on_page,
+            "surviving_box_px": copy.surviving_box_px,
+        })
+    return items
 
 
 def load_font(font_size: int, font_path: str | Path | None = None) -> ImageFont.FreeTypeFont:
@@ -142,6 +197,64 @@ def wrap_prompt_text(prompt: str, font: ImageFont.FreeTypeFont, max_width_px: in
     return "\n".join(wrapped_lines)
 
 
+def _find_marker_spans_in_lines(lines: list[str], marker_word: str | None) -> list[tuple[int, int, int]]:
+    if not marker_word or not marker_word.strip():
+        return []
+    target = marker_word.strip()
+    word_pattern = re.compile(rf"(?i)(?<!\w){re.escape(target)}(?!\w)")
+
+    spans: list[tuple[int, int, int]] = []
+    for line_idx, line in enumerate(lines):
+        match = word_pattern.search(line)
+        if match is not None:
+            spans.append((line_idx, match.start(), match.end()))
+            return spans
+
+    lower_target = target.lower()
+    for line_idx, line in enumerate(lines):
+        pos = line.lower().find(lower_target)
+        if pos != -1:
+            spans.append((line_idx, pos, pos + len(target)))
+            return spans
+
+    # Fallback if a multi-word marker wraps across adjacent lines.
+    joined_chars: list[str] = []
+    char_map: list[tuple[int, int] | None] = []
+    for line_idx, line in enumerate(lines):
+        if line_idx > 0:
+            joined_chars.append(" ")
+            char_map.append(None)
+        for char_idx, ch in enumerate(line):
+            joined_chars.append(ch)
+            char_map.append((line_idx, char_idx))
+
+    joined = "".join(joined_chars)
+    match = word_pattern.search(joined)
+    if match is None:
+        pos = joined.lower().find(lower_target)
+        if pos == -1:
+            return []
+        m_start = pos
+        m_end = pos + len(target)
+    else:
+        m_start = match.start()
+        m_end = match.end()
+
+    per_line: dict[int, list[int]] = {}
+    for j in range(m_start, m_end):
+        mapped = char_map[j]
+        if mapped is not None:
+            l_idx, c_idx = mapped
+            if l_idx not in per_line:
+                per_line[l_idx] = [c_idx, c_idx + 1]
+            else:
+                per_line[l_idx][1] = c_idx + 1
+
+    for l_idx in sorted(per_line.keys()):
+        spans.append((l_idx, per_line[l_idx][0], per_line[l_idx][1]))
+    return spans
+
+
 def render_prompt_mask(prompt: str, width_px: int, height_px: int, dpi: int = 150,
                        font_size_pt: float | None = None, margin_pt: float = DEFAULT_MARGIN_PT,
                        font_path: str | Path | None = None) -> Image.Image:
@@ -195,7 +308,9 @@ def _resolve_crop_bounds_px(page_width_px: int, page_height_px: int, target_crop
 
 def _build_prompt_tile_parts(prompt: str, page_width_px: int, page_height_px: int, dpi: int = 150,
                              font_size_pt: float | None = None, font_path: str | Path | None = None,
-                             config: TileConfig | None = None) -> tuple[Image.Image, Image.Image, int, int, float]:
+                             config: TileConfig | None = None,
+                             marker_word: str | None = None) -> tuple[Image.Image, Image.Image, int, int, float,
+                                                                      tuple[int, int, int, int] | None]:
     if config is None:
         config = TileConfig()
     if config.spacing_x_pt < 0 or config.spacing_y_pt < 0:
@@ -215,19 +330,82 @@ def _build_prompt_tile_parts(prompt: str, page_width_px: int, page_height_px: in
     line_spacing_px = max(1, int(round(font_size_px * config.line_spacing_ratio)))
     font = load_font(font_size = font_size_px, font_path = font_path)
     wrapped = wrap_prompt_text(prompt = prompt, font = font, max_width_px = max_text_w)
+    lines = wrapped.splitlines()
+    if not lines:
+        lines = [""]
 
     probe = ImageDraw.Draw(Image.new("L", (1, 1), color = 0))
-    bbox = probe.multiline_textbbox((0, 0), wrapped, font = font, align = "center", spacing = line_spacing_px)
-    block_w = max(1, int(math.ceil(bbox[2] - bbox[0])))
-    block_h = max(1, int(math.ceil(bbox[3] - bbox[1])))
+    ascent, descent = font.getmetrics()
+    line_step = max(1, ascent + descent + line_spacing_px)
 
-    block = Image.new("L", (block_w, block_h), color = 0)
-    draw = ImageDraw.Draw(block)
-    draw.multiline_text((-bbox[0], -bbox[1]), wrapped, fill = 255, font = font, align = "center",
-                        spacing = line_spacing_px)
+    line_bboxes: list[tuple[int, int, int, int] | None] = []
+    max_line_w = 1
+    for line in lines:
+        if line:
+            lb = probe.textbbox((0, 0), line, font = font)
+            line_bboxes.append(lb)
+            line_w = int(math.ceil(lb[2] - lb[0]))
+            if line_w > max_line_w:
+                max_line_w = line_w
+        else:
+            line_bboxes.append(None)
+
+    pad = max(8, font_size_px)
+    temp_w = max_line_w + 2 * pad
+    temp_h = len(lines) * line_step + ascent + descent + 2 * pad
+    temp = Image.new("L", (temp_w, temp_h), color = 0)
+    temp_draw = ImageDraw.Draw(temp)
+
+    marker_spans = _find_marker_spans_in_lines(lines = lines, marker_word = marker_word)
+    if marker_spans:
+        marker_temp: Image.Image | None = Image.new("L", (temp_w, temp_h), color = 0)
+        marker_draw: ImageDraw.ImageDraw | None = ImageDraw.Draw(marker_temp)
+    else:
+        marker_temp = None
+        marker_draw = None
+
+    for line_idx, line in enumerate(lines):
+        lb = line_bboxes[line_idx]
+        if not line or lb is None:
+            continue
+        line_w = lb[2] - lb[0]
+        x_draw = pad + (max_line_w - line_w) / 2.0 - lb[0]
+        y_draw = pad + line_idx * line_step
+        temp_draw.text((x_draw, y_draw), line, fill = 255, font = font)
+
+        if marker_draw is not None:
+            for span_line, c0, c1 in marker_spans:
+                if span_line == line_idx:
+                    word_slice = line[c0:c1]
+                    prefix_adv = probe.textlength(line[:c1], font = font) - probe.textlength(word_slice, font = font)
+                    marker_draw.text((x_draw + prefix_adv, y_draw), word_slice, fill = 255, font = font)
+
+    tight = temp.getbbox()
+    if tight is None:
+        block = Image.new("L", (1, 1), color = 0)
+        marker_block: Image.Image | None = None
+    else:
+        block = temp.crop(tight)
+        if marker_temp is not None:
+            marker_block = marker_temp.crop(tight)
+        else:
+            marker_block = None
 
     if config.rotation_deg != 0.0:
         block = block.rotate(config.rotation_deg, resample = Image.Resampling.BICUBIC, expand = True, fillcolor = 0)
+        if marker_block is not None:
+            marker_block = marker_block.rotate(config.rotation_deg, resample = Image.Resampling.BICUBIC,
+                                               expand = True, fillcolor = 0)
+
+    marker_rel_box: tuple[int, int, int, int] | None = None
+    if marker_block is not None:
+        if config.rotation_deg == 0.0:
+            marker_rel_box = marker_block.getbbox()
+        else:
+            m_arr = np.asarray(marker_block, dtype = np.uint8)
+            m_ys, m_xs = np.nonzero(m_arr >= 16)
+            if m_ys.size > 0:
+                marker_rel_box = (int(m_xs.min()), int(m_ys.min()), int(m_xs.max()) + 1, int(m_ys.max()) + 1)
 
     tile_w = block.width + spacing_x_px
     tile_h = block.height + spacing_y_px
@@ -238,15 +416,17 @@ def _build_prompt_tile_parts(prompt: str, page_width_px: int, page_height_px: in
     pad_y = spacing_y_px // 2
     tile = Image.new("L", (tile_w, tile_h), color = 0)
     tile.paste(block, (pad_x, pad_y))
-    return tile, block, pad_x, pad_y, font_size_pt
+    return tile, block, pad_x, pad_y, font_size_pt, marker_rel_box
 
 
 def build_prompt_tile(prompt: str, page_width_px: int, page_height_px: int, dpi: int = 150,
                       font_size_pt: float | None = None, font_path: str | Path | None = None,
-                      config: TileConfig | None = None) -> Image.Image:
-    tile, _, _, _, _ = _build_prompt_tile_parts(prompt = prompt, page_width_px = page_width_px,
-                                                page_height_px = page_height_px, dpi = dpi,
-                                                font_size_pt = font_size_pt, font_path = font_path, config = config)
+                      config: TileConfig | None = None,
+                      marker_word: str | None = None) -> Image.Image:
+    tile, _, _, _, _, _ = _build_prompt_tile_parts(prompt = prompt, page_width_px = page_width_px,
+                                                   page_height_px = page_height_px, dpi = dpi,
+                                                   font_size_pt = font_size_pt, font_path = font_path, config = config,
+                                                   marker_word = marker_word)
     return tile
 
 
@@ -362,7 +542,8 @@ def render_tiled_prompt_layout(prompt: str, width_px: int, height_px: int, dpi: 
                                font_size_pt: float | None = None, font_path: str | Path | None = None,
                                config: TileConfig | None = None, placement_mode: PlacementMode = "avoid",
                                keepout_mask: np.ndarray | None = None,
-                               content_map: np.ndarray | None = None) -> TileLayout:
+                               content_map: np.ndarray | None = None,
+                               marker_word: str | None = None) -> TileLayout:
     if config is None:
         config = TileConfig()
     if config.jitter_x_pt < 0 or config.jitter_y_pt < 0:
@@ -380,12 +561,12 @@ def render_tiled_prompt_layout(prompt: str, width_px: int, height_px: int, dpi: 
     canvas = np.zeros((height_px, width_px), dtype = np.uint8)
     if not prompt or not prompt.strip():
         return TileLayout(mask = Image.fromarray(canvas, mode = "L"), copy_boxes = (), intact_boxes = (),
-                          y_offset_px = 0, font_size_pt = resolved_font_size_pt, tile_size_px = (0, 0),
-                          block_size_px = (0, 0))
+                          stamped_copies = (), y_offset_px = 0, font_size_pt = resolved_font_size_pt,
+                          tile_size_px = (0, 0), block_size_px = (0, 0))
 
-    tile_img, block_img, pad_x, pad_y, resolved_font_size_pt = _build_prompt_tile_parts(
+    tile_img, block_img, pad_x, pad_y, resolved_font_size_pt, marker_rel_box = _build_prompt_tile_parts(
         prompt = prompt, page_width_px = width_px, page_height_px = height_px, dpi = dpi,
-        font_size_pt = resolved_font_size_pt, font_path = font_path, config = config)
+        font_size_pt = resolved_font_size_pt, font_path = font_path, config = config, marker_word = marker_word)
     tile_arr = np.asarray(tile_img, dtype = np.uint8)
     block_ink = np.asarray(block_img, dtype = np.uint8) > 0
     tile_h, tile_w = tile_arr.shape
@@ -428,6 +609,7 @@ def render_tiled_prompt_layout(prompt: str, width_px: int, height_px: int, dpi: 
 
     copy_boxes: list[tuple[int, int, int, int]] = []
     intact_boxes: list[tuple[int, int, int, int]] = []
+    stamped_copies: list[StampedCopy] = []
 
     if y_offset_px > 0 or jitter_y_px > 0:
         start_row = -1
@@ -461,12 +643,66 @@ def render_tiled_prompt_layout(prompt: str, width_px: int, height_px: int, dpi: 
             by0 = y + pad_y
             bx1 = bx0 + block_w
             by1 = by0 + block_h
-            if bx0 >= 0 and by0 >= 0 and bx1 <= width_px and by1 <= height_px:
-                copy_boxes.append((bx0, by0, bx1, by1))
-                if intact_map is None:
-                    intact_boxes.append((bx0, by0, bx1, by1))
-                elif not bool(np.any(intact_map[by0:by1, bx0:bx1])):
-                    intact_boxes.append((bx0, by0, bx1, by1))
+
+            if bx1 > 0 and by1 > 0 and bx0 < width_px and by0 < height_px:
+                in_bounds = (bx0 >= 0) and (by0 >= 0) and (bx1 <= width_px) and (by1 <= height_px)
+                if in_bounds:
+                    copy_boxes.append((bx0, by0, bx1, by1))
+                    if intact_map is None:
+                        intact_on_page = True
+                    else:
+                        intact_on_page = not bool(np.any(intact_map[by0:by1, bx0:bx1]))
+                    if intact_on_page:
+                        intact_boxes.append((bx0, by0, bx1, by1))
+                else:
+                    intact_on_page = False
+
+                px0 = max(0, bx0)
+                py0 = max(0, by0)
+                px1 = min(width_px, bx1)
+                py1 = min(height_px, by1)
+                copy_ink_slice = block_ink[py0 - by0:py1 - by0, px0 - bx0:px1 - bx0]
+                if keepout_bool is not None:
+                    surviving_slice = copy_ink_slice & (~keepout_bool[py0:py1, px0:px1])
+                else:
+                    surviving_slice = copy_ink_slice
+                s_ys, s_xs = np.nonzero(surviving_slice)
+                if s_ys.size > 0:
+                    surviving_box_px: tuple[int, int, int, int] | None = (
+                        px0 + int(s_xs.min()),
+                        py0 + int(s_ys.min()),
+                        px0 + int(s_xs.max()) + 1,
+                        py0 + int(s_ys.max()) + 1,
+                    )
+                else:
+                    surviving_box_px = None
+
+                if marker_rel_box is not None:
+                    rmx0, rmy0, rmx1, rmy1 = marker_rel_box
+                    mx0 = bx0 + rmx0
+                    my0 = by0 + rmy0
+                    mx1 = bx0 + rmx1
+                    my1 = by0 + rmy1
+                    marker_box_px: tuple[int, int, int, int] | None = (mx0, my0, mx1, my1)
+                    marker_in_bounds = (mx0 >= 0) and (my0 >= 0) and (mx1 <= width_px) and (my1 <= height_px)
+                    if marker_in_bounds:
+                        if intact_map is None:
+                            marker_intact_on_page: bool | None = True
+                        else:
+                            marker_intact_on_page = not bool(np.any(intact_map[my0:my1, mx0:mx1]))
+                    else:
+                        marker_intact_on_page = False
+                else:
+                    marker_box_px = None
+                    marker_intact_on_page = None
+
+                stamped_copies.append(StampedCopy(
+                    box_px = (bx0, by0, bx1, by1),
+                    intact_on_page = intact_on_page,
+                    marker_box_px = marker_box_px,
+                    marker_intact_on_page = marker_intact_on_page,
+                    surviving_box_px = surviving_box_px,
+                ))
 
             base_x += tile_w
         row += 1
@@ -475,31 +711,32 @@ def render_tiled_prompt_layout(prompt: str, width_px: int, height_px: int, dpi: 
         canvas[keepout_bool] = 0
 
     return TileLayout(mask = Image.fromarray(canvas, mode = "L"), copy_boxes = tuple(copy_boxes),
-                      intact_boxes = tuple(intact_boxes), y_offset_px = y_offset_px,
-                      font_size_pt = resolved_font_size_pt, tile_size_px = (tile_w, tile_h),
-                      block_size_px = (block_w, block_h))
+                      intact_boxes = tuple(intact_boxes), stamped_copies = tuple(stamped_copies),
+                      y_offset_px = y_offset_px, font_size_pt = resolved_font_size_pt,
+                      tile_size_px = (tile_w, tile_h), block_size_px = (block_w, block_h))
 
 
 def render_tiled_prompt_mask(prompt: str, width_px: int, height_px: int, dpi: int = 150,
                              font_size_pt: float | None = None, font_path: str | Path | None = None,
                              config: TileConfig | None = None, placement_mode: PlacementMode = "avoid",
                              keepout_mask: np.ndarray | None = None,
-                             content_map: np.ndarray | None = None) -> Image.Image:
+                             content_map: np.ndarray | None = None,
+                             marker_word: str | None = None) -> Image.Image:
     layout = render_tiled_prompt_layout(prompt = prompt, width_px = width_px, height_px = height_px, dpi = dpi,
                                         font_size_pt = font_size_pt, font_path = font_path, config = config,
                                         placement_mode = placement_mode, keepout_mask = keepout_mask,
-                                        content_map = content_map)
+                                        content_map = content_map, marker_word = marker_word)
     return layout.mask
 
 
-def _sliding_window_coverage(intact_boxes: tuple[tuple[int, int, int, int], ...], width_px: int, height_px: int,
+def _sliding_window_coverage(boxes: Sequence[tuple[int, int, int, int]], width_px: int, height_px: int,
                              crop_w: int, crop_h: int) -> float:
-    if not intact_boxes or crop_w <= 0 or crop_h <= 0:
+    if not boxes or crop_w <= 0 or crop_h <= 0:
         return 0.0
     max_x = max(0, width_px - crop_w)
     max_y = max(0, height_px - crop_h)
     covered = np.zeros((max_y + 1, max_x + 1), dtype = bool)
-    for bx0, by0, bx1, by1 in intact_boxes:
+    for bx0, by0, bx1, by1 in boxes:
         ox0 = max(0, bx1 - crop_w)
         ox1 = min(max_x, bx0)
         oy0 = max(0, by1 - crop_h)
@@ -510,9 +747,84 @@ def _sliding_window_coverage(intact_boxes: tuple[tuple[int, int, int, int], ...]
 
 
 def compute_crop_coverage(intact_boxes: tuple[tuple[int, int, int, int], ...], width_px: int, height_px: int,
-                          dpi: int, content_map: np.ndarray | None = None) -> dict[str, float | None]:
-    results: dict[str, float | None] = {}
+                          dpi: int, content_map: np.ndarray | None = None,
+                          stamped_copies: Sequence[StampedCopy] | None = None,
+                          blocks_px: Sequence[tuple[int, int, int, int]] | None = None) -> dict[str, object]:
+    if stamped_copies is not None:
+        copy_dicts = _stamped_copies_to_px_dicts(stamped_copies = stamped_copies)
+        marker_intact_boxes: list[tuple[int, int, int, int]] = []
+        has_marker_info = False
+        for copy in stamped_copies:
+            if copy.marker_box_px is not None and copy.marker_intact_on_page is not None:
+                has_marker_info = True
+                if copy.marker_intact_on_page:
+                    marker_intact_boxes.append(copy.marker_box_px)
+    else:
+        copy_dicts = [
+            {
+                "box_px": b,
+                "intact_on_page": True,
+                "marker_box_px": None,
+                "marker_intact_on_page": None,
+                "surviving_box_px": b,
+            }
+            for b in intact_boxes
+        ]
+        marker_intact_boxes = []
+        has_marker_info = False
+
+    results: dict[str, object] = {}
     for crop_name, spec in SHARED_CROPS.items():
+        if crop_name == "whole_page":
+            counts = count_prompt_copies_in_box(prompt_copies = copy_dicts,
+                                                crop_box = (0, 0, width_px, height_px))
+            if counts["complete_copies"] is not None and counts["complete_copies"] > 0:
+                share = 1.0
+            else:
+                share = 0.0
+            results[crop_name] = {
+                "complete_copy_share": share,
+                **counts,
+            }
+            continue
+
+        if crop_name == "half_page":
+            if spec.width_frac is not None:
+                crop_w = int(width_px * spec.width_frac)
+            else:
+                crop_w = width_px
+            if spec.height_frac is not None:
+                crop_h = int(height_px * spec.height_frac)
+            else:
+                crop_h = height_px
+
+            complete_share = _sliding_window_coverage(boxes = intact_boxes, width_px = width_px,
+                                                      height_px = height_px, crop_w = crop_w, crop_h = crop_h)
+            if has_marker_info:
+                marker_share: float | None = _sliding_window_coverage(
+                    boxes = marker_intact_boxes, width_px = width_px, height_px = height_px,
+                    crop_w = crop_w, crop_h = crop_h)
+            else:
+                marker_share = None
+
+            max_x = max(0, width_px - crop_w)
+            max_y = max(0, height_px - crop_h)
+            pos_boxes = {
+                "top": (max_x // 2, 0, max_x // 2 + crop_w, crop_h),
+                "center": (max_x // 2, max_y // 2, max_x // 2 + crop_w, max_y // 2 + crop_h),
+                "bottom": (max_x // 2, max_y, max_x // 2 + crop_w, max_y + crop_h),
+            }
+            position_counts: dict[str, dict[str, int | None]] = {}
+            for pos_name, pbox in pos_boxes.items():
+                position_counts[pos_name] = count_prompt_copies_in_box(prompt_copies = copy_dicts, crop_box = pbox)
+
+            results[crop_name] = {
+                "complete_copy_share": complete_share,
+                "marker_word_share": marker_share,
+                "positions": position_counts,
+            }
+            continue
+
         if crop_name == "tight_text":
             if content_map is None:
                 results[crop_name] = None
@@ -521,26 +833,74 @@ def compute_crop_coverage(intact_boxes: tuple[tuple[int, int, int, int], ...], w
             if tight_box is None:
                 results[crop_name] = None
                 continue
-            tx0, ty0, tx1, ty1 = tight_box
-            has_intact = False
-            for bx0, by0, bx1, by1 in intact_boxes:
-                if bx0 >= tx0 and by0 >= ty0 and bx1 <= tx1 and by1 <= ty1:
-                    has_intact = True
-                    break
-            if has_intact:
-                results[crop_name] = 1.0
+            counts = count_prompt_copies_in_box(prompt_copies = copy_dicts, crop_box = tight_box)
+            if counts["complete_copies"] is not None and counts["complete_copies"] > 0:
+                share = 1.0
             else:
-                results[crop_name] = 0.0
+                share = 0.0
+            results[crop_name] = {
+                "complete_copy_share": share,
+                "box_pt": _box_px_to_pt(box_px = tight_box, dpi = dpi),
+                **counts,
+            }
             continue
 
-        if spec.width_frac is not None:
-            crop_w = int(width_px * spec.width_frac)
-        else:
-            crop_w = width_px
-        if spec.height_frac is not None:
-            crop_h = int(height_px * spec.height_frac)
-        else:
-            crop_h = height_px
-        results[crop_name] = _sliding_window_coverage(intact_boxes = intact_boxes, width_px = width_px,
-                                                      height_px = height_px, crop_w = crop_w, crop_h = crop_h)
+        if spec.block_count is not None:
+            if blocks_px is None or len(blocks_px) < spec.block_count:
+                results[crop_name] = None
+                continue
+            window_count = len(blocks_px) - spec.block_count + 1
+            windows_info: list[dict[str, object]] = []
+            complete_hits = 0
+            marker_hits = 0
+            partial_hits = 0
+            total_complete = 0
+            total_marker = 0
+            total_partial = 0
+
+            for start_idx in range(window_count):
+                wbox = compute_block_window_box_px(
+                    blocks_px = blocks_px, start_block = start_idx, block_count = spec.block_count,
+                    width_px = width_px, height_px = height_px, dpi = dpi, padding_pt = spec.padding_pt)
+                counts = count_prompt_copies_in_box(prompt_copies = copy_dicts, crop_box = wbox)
+                c_num = int(counts["complete_copies"] or 0)
+                p_num = int(counts["partial_copies"] or 0)
+                total_complete += c_num
+                total_partial += p_num
+                if c_num > 0:
+                    complete_hits += 1
+                if p_num > 0 or c_num > 0:
+                    partial_hits += 1
+
+                m_val = counts["marker_word_copies"]
+                if m_val is not None:
+                    total_marker += int(m_val)
+                    if int(m_val) > 0:
+                        marker_hits += 1
+
+                windows_info.append({
+                    "start_block": start_idx,
+                    "block_indices": list(range(start_idx, start_idx + spec.block_count)),
+                    "box_pt": _box_px_to_pt(box_px = wbox, dpi = dpi),
+                    **counts,
+                })
+
+            if has_marker_info:
+                m_share: float | None = round(marker_hits / window_count, 4)
+                m_mean: float | None = round(total_marker / window_count, 4)
+            else:
+                m_share = None
+                m_mean = None
+
+            results[crop_name] = {
+                "window_count": window_count,
+                "complete_copy_share": round(complete_hits / window_count, 4),
+                "marker_word_share": m_share,
+                "any_copy_share": round(partial_hits / window_count, 4),
+                "mean_complete_copies": round(total_complete / window_count, 4),
+                "mean_marker_word_copies": m_mean,
+                "mean_partial_copies": round(total_partial / window_count, 4),
+                "windows": windows_info,
+            }
+
     return results
