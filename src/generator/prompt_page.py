@@ -2,6 +2,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import io
+import math
 import numpy as np
 import PIL
 import platform
@@ -37,10 +38,12 @@ DEFAULT_PLACEMENT_MODE: PlacementMode = "hybrid"
 DEFAULT_INK_THRESHOLD = 15.0
 DEFAULT_CONTENT_EXPAND_PX = 8
 DEFAULT_BG_DOWNSAMPLE = 4
-DEFAULT_BG_MEDIAN_SIZE = 9
-DEFAULT_BLOCK_GAP_MULTIPLIER = 2.0
+DEFAULT_BG_FILTER_SIZE = 9
+DEFAULT_BLOCK_GAP_MULTIPLIER = 1.2
 DEFAULT_MIN_LINE_GAP_PT = 1.0
-BLOCK_DETECTION_LIMITATION = "Vertical-gap block splitting merges two-column layouts."
+DEFAULT_MIN_LINE_HEIGHT_PT = 3.0
+DEFAULT_PDF_TEXT_MIN_INK_COVERAGE = 0.5
+BLOCK_DETECTION_LIMITATION = "Pixel fallback splits only on vertical gaps, which merges two-column layouts."
 
 RenderMode = Literal["image", "vector_outline"]
 
@@ -87,22 +90,45 @@ def _validate_render_mode(render_mode: RenderMode) -> None:
 
 def build_ink_map(background: np.ndarray, ink_threshold: float = DEFAULT_INK_THRESHOLD,
                   bg_downsample: int = DEFAULT_BG_DOWNSAMPLE,
-                  bg_median_size: int = DEFAULT_BG_MEDIAN_SIZE) -> np.ndarray:
+                  bg_filter_size: int = DEFAULT_BG_FILTER_SIZE) -> np.ndarray:
     if background.dtype != np.uint8 or background.ndim != 3 or background.shape[2] != 3:
         raise ValueError()
-    height_px, width_px = background.shape[:2]
-    small_w = max(1, width_px // bg_downsample)
-    small_h = max(1, height_px // bg_downsample)
-    if bg_median_size % 2 == 1:
-        size = bg_median_size
-    else:
-        size = bg_median_size + 1
+    if bg_downsample <= 0 or bg_filter_size <= 0:
+        raise ValueError()
 
-    img = Image.fromarray(background, mode = "RGB")
-    small = img.resize((small_w, small_h), resample = Image.Resampling.BILINEAR)
-    bg_small = small.filter(ImageFilter.MedianFilter(size = size))
-    local_bg = np.asarray(bg_small.resize((width_px, height_px), resample = Image.Resampling.BILINEAR),
-                          dtype = np.uint8)
+    height_px, width_px = background.shape[:2]
+    if bg_filter_size % 2 == 1:
+        size = bg_filter_size
+    else:
+        size = bg_filter_size + 1
+
+    pad_h = (bg_downsample - (height_px % bg_downsample)) % bg_downsample
+    pad_w = (bg_downsample - (width_px % bg_downsample)) % bg_downsample
+    if pad_h > 0 or pad_w > 0:
+        padded = np.pad(background, ((0, pad_h), (0, pad_w), (0, 0)), mode = "edge")
+    else:
+        padded = background
+
+    small_h = padded.shape[0] // bg_downsample
+    small_w = padded.shape[1] // bg_downsample
+    reshaped = padded.reshape(small_h, bg_downsample, small_w, bg_downsample, 3)
+
+    sample = background[::4, ::4, :]
+    sample_luma = 0.2126 * sample[:, :, 0] + 0.7152 * sample[:, :, 1] + 0.0722 * sample[:, :, 2]
+    is_light_page = float(np.median(sample_luma)) >= 128.0
+
+    if is_light_page:
+        # Block-max + morphological closing keeps local_bg >= background so dense text cannot darken paper.
+        reduced = reshaped.max(axis = (1, 3))
+        bg_small = Image.fromarray(reduced, mode = "RGB").filter(ImageFilter.MaxFilter(size = size))
+        bg_small = bg_small.filter(ImageFilter.MinFilter(size = size))
+    else:
+        reduced = reshaped.min(axis = (1, 3))
+        bg_small = Image.fromarray(reduced, mode = "RGB").filter(ImageFilter.MinFilter(size = size))
+        bg_small = bg_small.filter(ImageFilter.MaxFilter(size = size))
+
+    bg_arr = np.asarray(bg_small, dtype = np.uint8)
+    local_bg = np.repeat(np.repeat(bg_arr, bg_downsample, axis = 0), bg_downsample, axis = 1)[:height_px, :width_px]
     max_channel_diff = np.abs(background.astype(np.int16) - local_bg.astype(np.int16)).max(axis = 2)
     return max_channel_diff >= ink_threshold
 
@@ -143,12 +169,90 @@ def _find_true_runs(flags: np.ndarray) -> list[tuple[int, int]]:
         runs.append((int(s), int(e)))
     return runs
 
-def detect_page_blocks(ink_map: np.ndarray, dpi: int,
-                       block_gap_multiplier: float = DEFAULT_BLOCK_GAP_MULTIPLIER,
-                       min_line_gap_pt: float = DEFAULT_MIN_LINE_GAP_PT) -> tuple[list[tuple[int, int, int, int]],
-                                                                                  list[list[float]],
-                                                                                  dict[str, object]]:
-    """Split a page's ink map into vertical blocks wherever the gap exceeds a multiple of median line spacing.
+def _detect_blocks_from_pdf_text(page: pymupdf.Page, ink_map: np.ndarray, dpi: int,
+                                 min_ink_coverage: float = DEFAULT_PDF_TEXT_MIN_INK_COVERAGE) -> tuple[
+                                     list[tuple[int, int, int, int]],
+                                     list[list[float]],
+                                     int,
+                                     float]:
+    height_px, width_px = ink_map.shape
+    page_w_pt = float(page.rect.width)
+    page_h_pt = float(page.rect.height)
+    text_dict = page.get_text("dict")
+    raw_blocks = text_dict.get("blocks", [])
+
+    raw_boxes_pt: list[list[float]] = []
+    line_count = 0
+    for block in raw_blocks:
+        if block.get("type") != 0:
+            continue
+        lines = block.get("lines", [])
+        line_boxes: list[tuple[float, float, float, float]] = []
+        for line in lines:
+            spans = line.get("spans", [])
+            has_non_ws = False
+            for span in spans:
+                if str(span.get("text", "")).strip():
+                    has_non_ws = True
+                    break
+            if not has_non_ws:
+                continue
+            lb = line.get("bbox")
+            if lb is not None and len(lb) == 4:
+                line_boxes.append((float(lb[0]), float(lb[1]), float(lb[2]), float(lb[3])))
+        if not line_boxes:
+            continue
+
+        line_count += len(line_boxes)
+        bx0 = max(0.0, min(b[0] for b in line_boxes))
+        by0 = max(0.0, min(b[1] for b in line_boxes))
+        bx1 = min(page_w_pt, max(b[2] for b in line_boxes))
+        by1 = min(page_h_pt, max(b[3] for b in line_boxes))
+        if bx1 <= bx0 or by1 <= by0:
+            continue
+        raw_boxes_pt.append([round(bx0, 4), round(by0, 4), round(bx1, 4), round(by1, 4)])
+
+    raw_boxes_pt.sort(key = lambda b: (b[1], b[0]))
+
+    scale = float(dpi) / 72.0
+    blocks_px: list[tuple[int, int, int, int]] = []
+    blocks_pt: list[list[float]] = []
+    for box in raw_boxes_pt:
+        px0 = max(0, int(math.floor(box[0] * scale)))
+        py0 = max(0, int(math.floor(box[1] * scale)))
+        px1 = min(width_px, int(math.ceil(box[2] * scale)))
+        py1 = min(height_px, int(math.ceil(box[3] * scale)))
+        if px1 > px0 and py1 > py0:
+            blocks_px.append((px0, py0, px1, py1))
+            blocks_pt.append(box)
+
+    total_ink = int(np.count_nonzero(ink_map))
+    if total_ink == 0 or not blocks_px:
+        return [], [], line_count, 0.0
+
+    pad_px = max(2, int(round(2.0 * scale)))
+    covered_mask = np.zeros((height_px, width_px), dtype = bool)
+    for px0, py0, px1, py1 in blocks_px:
+        cx0 = max(0, px0 - pad_px)
+        cy0 = max(0, py0 - pad_px)
+        cx1 = min(width_px, px1 + pad_px)
+        cy1 = min(height_px, py1 + pad_px)
+        covered_mask[cy0:cy1, cx0:cx1] = True
+
+    covered_ink = int(np.count_nonzero(ink_map & covered_mask))
+    coverage = covered_ink / float(total_ink)
+    if coverage < min_ink_coverage:
+        return [], [], line_count, round(coverage, 4)
+
+    return blocks_px, blocks_pt, line_count, round(coverage, 4)
+
+def detect_page_blocks_from_ink_map(ink_map: np.ndarray, dpi: int,
+                                    block_gap_multiplier: float = DEFAULT_BLOCK_GAP_MULTIPLIER,
+                                    min_line_gap_pt: float = DEFAULT_MIN_LINE_GAP_PT) -> tuple[
+                                        list[tuple[int, int, int, int]],
+                                        list[list[float]],
+                                        dict[str, object]]:
+    """Split a page's ink map into vertical blocks wherever the gap exceeds a multiple of median line height.
 
     Known limitation: splitting only on vertical gaps merges two-column layouts.
     """
@@ -162,12 +266,15 @@ def detect_page_blocks(ink_map: np.ndarray, dpi: int,
     raw_runs = _find_true_runs(flags = row_has_ink)
     if not raw_runs:
         return [], [], {
-            "source_map": "ink_map",
+            "method": "ink_map",
             "block_gap_multiplier": block_gap_multiplier,
+            "gap_reference": "median_line_height",
             "min_line_gap_pt": min_line_gap_pt,
             "line_count": 0,
-            "median_line_gap_pt": None,
+            "block_count": 0,
+            "median_line_height_pt": None,
             "gap_threshold_pt": None,
+            "pdf_text_ink_coverage": None,
             "known_limitation": BLOCK_DETECTION_LIMITATION,
         }
 
@@ -181,30 +288,29 @@ def detect_page_blocks(ink_map: np.ndarray, dpi: int,
             line_runs.append((y0, y1))
 
     px_to_pt = 72.0 / float(dpi)
-    if len(line_runs) == 1:
-        groups: list[tuple[int, int]] = [line_runs[0]]
-        median_gap_pt: float | None = None
-        threshold_pt: float | None = None
+    min_line_height_px = max(2, int(round(DEFAULT_MIN_LINE_HEIGHT_PT * dpi / 72.0)))
+    all_heights = [y1 - y0 for y0, y1 in line_runs]
+    substantial_heights = [h for h in all_heights if h >= min_line_height_px]
+    if substantial_heights:
+        median_line_height_px = float(np.median(substantial_heights))
     else:
-        gaps_px: list[int] = []
-        for idx in range(len(line_runs) - 1):
-            gaps_px.append(line_runs[idx + 1][0] - line_runs[idx][1])
-        median_gap_px = float(np.median(gaps_px))
-        threshold_px = median_gap_px * block_gap_multiplier
-        median_gap_pt = round(median_gap_px * px_to_pt, 4)
-        threshold_pt = round(threshold_px * px_to_pt, 4)
+        median_line_height_px = float(np.median(all_heights))
 
-        groups = []
-        cur_y0, cur_y1 = line_runs[0]
-        for idx, gap_px in enumerate(gaps_px):
-            next_y0, next_y1 = line_runs[idx + 1]
-            if float(gap_px) > threshold_px:
-                groups.append((cur_y0, cur_y1))
-                cur_y0 = next_y0
-                cur_y1 = next_y1
-            else:
-                cur_y1 = next_y1
-        groups.append((cur_y0, cur_y1))
+    threshold_px = median_line_height_px * block_gap_multiplier
+    median_line_height_pt = round(median_line_height_px * px_to_pt, 4)
+    threshold_pt = round(threshold_px * px_to_pt, 4)
+
+    groups: list[tuple[int, int]] = []
+    cur_y0, cur_y1 = line_runs[0]
+    for next_y0, next_y1 in line_runs[1:]:
+        gap_px = next_y0 - cur_y1
+        if float(gap_px) > threshold_px:
+            groups.append((cur_y0, cur_y1))
+            cur_y0 = next_y0
+            cur_y1 = next_y1
+        else:
+            cur_y1 = next_y1
+    groups.append((cur_y0, cur_y1))
 
     blocks_px: list[tuple[int, int, int, int]] = []
     blocks_pt: list[list[float]] = []
@@ -224,14 +330,48 @@ def detect_page_blocks(ink_map: np.ndarray, dpi: int,
         ])
 
     info: dict[str, object] = {
-        "source_map": "ink_map",
+        "method": "ink_map",
         "block_gap_multiplier": block_gap_multiplier,
+        "gap_reference": "median_line_height",
         "min_line_gap_pt": min_line_gap_pt,
         "line_count": len(line_runs),
-        "median_line_gap_pt": median_gap_pt,
+        "block_count": len(blocks_pt),
+        "median_line_height_pt": median_line_height_pt,
         "gap_threshold_pt": threshold_pt,
+        "pdf_text_ink_coverage": None,
         "known_limitation": BLOCK_DETECTION_LIMITATION,
     }
+    return blocks_px, blocks_pt, info
+
+def detect_page_blocks(ink_map: np.ndarray, dpi: int,
+                       block_gap_multiplier: float = DEFAULT_BLOCK_GAP_MULTIPLIER,
+                       min_line_gap_pt: float = DEFAULT_MIN_LINE_GAP_PT,
+                       page: pymupdf.Page | None = None) -> tuple[list[tuple[int, int, int, int]],
+                                                                  list[list[float]],
+                                                                  dict[str, object]]:
+    pdf_text_coverage: float | None = None
+    if page is not None:
+        pdf_blocks_px, pdf_blocks_pt, pdf_line_count, pdf_text_coverage = _detect_blocks_from_pdf_text(
+            page = page, ink_map = ink_map, dpi = dpi)
+        if pdf_blocks_px:
+            info: dict[str, object] = {
+                "method": "pdf_text",
+                "block_gap_multiplier": block_gap_multiplier,
+                "gap_reference": "median_line_height",
+                "min_line_gap_pt": min_line_gap_pt,
+                "line_count": pdf_line_count,
+                "block_count": len(pdf_blocks_pt),
+                "median_line_height_pt": None,
+                "gap_threshold_pt": None,
+                "pdf_text_ink_coverage": pdf_text_coverage,
+                "known_limitation": BLOCK_DETECTION_LIMITATION,
+            }
+            return pdf_blocks_px, pdf_blocks_pt, info
+
+    blocks_px, blocks_pt, info = detect_page_blocks_from_ink_map(
+        ink_map = ink_map, dpi = dpi, block_gap_multiplier = block_gap_multiplier,
+        min_line_gap_pt = min_line_gap_pt)
+    info["pdf_text_ink_coverage"] = pdf_text_coverage
     return blocks_px, blocks_pt, info
 
 def _enforce_plain_colorspaces(page: pymupdf.Page, image_xref: int | None) -> None:
@@ -353,12 +493,15 @@ def build_pdf(output_path: str | Path, prompt: str, dpi: int = 150, delta: float
         "content_box_pt": None,
         "blocks_pt": [],
         "block_detection": {
-            "source_map": "ink_map",
+            "method": "none",
             "block_gap_multiplier": block_gap_multiplier,
+            "gap_reference": "median_line_height",
             "min_line_gap_pt": DEFAULT_MIN_LINE_GAP_PT,
             "line_count": 0,
-            "median_line_gap_pt": None,
+            "block_count": 0,
+            "median_line_height_pt": None,
             "gap_threshold_pt": None,
+            "pdf_text_ink_coverage": None,
             "known_limitation": BLOCK_DETECTION_LIMITATION,
         },
         "hybrid_y_offset_px": layout.y_offset_px,
@@ -454,7 +597,7 @@ def inject_into_pdf(input_path: str | Path, output_path: str | Path, prompt: str
             content_map = build_content_map(ink_map = ink_map, expand_px = content_expand_px)
             content_box_pt = compute_content_box_pt(content_map = content_map, dpi = dpi)
             blocks_px, blocks_pt, block_info = detect_page_blocks(
-                ink_map = ink_map, dpi = dpi, block_gap_multiplier = block_gap_multiplier)
+                ink_map = ink_map, dpi = dpi, block_gap_multiplier = block_gap_multiplier, page = out_page)
 
             page_reports.append({
                 "page": page_index + 1,
