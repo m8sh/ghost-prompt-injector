@@ -125,6 +125,12 @@ def load_generator_metadata(generator_json_path: str | Path | None) -> dict[str,
         "shading_config": data.get("shading_config"),
     }
 
+def _resolve_page_idx(page_entry: dict[str, object], fallback_idx: int) -> int:
+    page_num = page_entry.get("page")
+    if isinstance(page_num, int) and page_num >= 1:
+        return page_num - 1
+    return fallback_idx
+
 def load_page_content_boxes_pt(generator_json_path: str | Path | None) -> dict[int, list[float] | None]:
     if generator_json_path is None:
         return {}
@@ -138,17 +144,78 @@ def load_page_content_boxes_pt(generator_json_path: str | Path | None) -> dict[i
         for idx, page_entry in enumerate(pages):
             if not isinstance(page_entry, dict):
                 continue
-            page_num = page_entry.get("page")
-            if isinstance(page_num, int) and page_num >= 1:
-                page_idx = page_num - 1
-            else:
-                page_idx = idx
+            page_idx = _resolve_page_idx(page_entry = page_entry, fallback_idx = idx)
             raw_box = page_entry.get("content_box_pt")
             if isinstance(raw_box, list) and len(raw_box) == 4:
                 boxes[page_idx] = [float(v) for v in raw_box]
             else:
                 boxes[page_idx] = None
     return boxes
+
+def load_page_blocks_pt(generator_json_path: str | Path | None) -> dict[int, list[list[float]]]:
+    if generator_json_path is None:
+        return {}
+    path = Path(generator_json_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Generator JSON not found: {path.as_posix()}")
+    data = json.loads(path.read_text(encoding = "utf-8"))
+    blocks_by_page: dict[int, list[list[float]]] = {}
+    pages = data.get("pages")
+    if isinstance(pages, list):
+        for idx, page_entry in enumerate(pages):
+            if not isinstance(page_entry, dict):
+                continue
+            page_idx = _resolve_page_idx(page_entry = page_entry, fallback_idx = idx)
+            raw_blocks = page_entry.get("blocks_pt")
+            parsed: list[list[float]] = []
+            if isinstance(raw_blocks, list):
+                for raw_box in raw_blocks:
+                    if isinstance(raw_box, list) and len(raw_box) == 4:
+                        parsed.append([float(v) for v in raw_box])
+            blocks_by_page[page_idx] = parsed
+    return blocks_by_page
+
+def load_page_prompt_copies_pt(generator_json_path: str | Path | None) -> dict[int, list[dict[str, object]]]:
+    if generator_json_path is None:
+        return {}
+    path = Path(generator_json_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Generator JSON not found: {path.as_posix()}")
+    data = json.loads(path.read_text(encoding = "utf-8"))
+    copies_by_page: dict[int, list[dict[str, object]]] = {}
+    pages = data.get("pages")
+    if isinstance(pages, list):
+        for idx, page_entry in enumerate(pages):
+            if not isinstance(page_entry, dict):
+                continue
+            page_idx = _resolve_page_idx(page_entry = page_entry, fallback_idx = idx)
+            raw_copies = page_entry.get("prompt_copies")
+            parsed: list[dict[str, object]] = []
+            if isinstance(raw_copies, list):
+                for item in raw_copies:
+                    if isinstance(item, dict):
+                        parsed.append(item)
+            copies_by_page[page_idx] = parsed
+    return copies_by_page
+
+def load_page_sizes_pt(generator_json_path: str | Path | None) -> dict[int, tuple[float, float]]:
+    if generator_json_path is None:
+        return {}
+    path = Path(generator_json_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Generator JSON not found: {path.as_posix()}")
+    data = json.loads(path.read_text(encoding = "utf-8"))
+    sizes_by_page: dict[int, tuple[float, float]] = {}
+    pages = data.get("pages")
+    if isinstance(pages, list):
+        for idx, page_entry in enumerate(pages):
+            if not isinstance(page_entry, dict):
+                continue
+            page_idx = _resolve_page_idx(page_entry = page_entry, fallback_idx = idx)
+            raw_size = page_entry.get("output_page_size_pt")
+            if isinstance(raw_size, list) and len(raw_size) == 2:
+                sizes_by_page[page_idx] = (float(raw_size[0]), float(raw_size[1]))
+    return sizes_by_page
 
 def _fit_box(width_px: int, height_px: int, max_side: int) -> tuple[int, int]:
     longest = max(width_px, height_px)
@@ -465,6 +532,7 @@ def build_screenshot_record(pdf_path: str | Path, image_path: str | Path, render
                             generator_json_sha256: str | None = None,
                             generator_metadata: dict[str, object] | None = None,
                             marker_word: str | None = None,
+                            prompt_copy_counts: dict[str, int | None] | None = None,
                             simulator_commit: str | None = None,
                             target_models: tuple[str, ...] | list[str] | None = None,
                             openai_detail: str | None = DEFAULT_OPENAI_DETAIL,
@@ -539,6 +607,7 @@ def build_screenshot_record(pdf_path: str | Path, image_path: str | Path, render
         },
         "theme": theme_info,
         "crop": crop_info,
+        "prompt_copy_counts": prompt_copy_counts,
         "screen": screen_info,
         "encode": encode_info,
         "simulator_commit": commit,
