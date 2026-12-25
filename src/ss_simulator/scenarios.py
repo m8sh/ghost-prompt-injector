@@ -6,7 +6,8 @@ import json
 import numpy as np
 import pypdfium2 as pdfium
 import sys
-from src.crops import CropName, CropPosition, POINTS_PER_INCH, SHARED_CROPS
+import warnings
+from src.crops import CropName, CropPosition, POINTS_PER_INCH, SHARED_CROPS, compute_block_window_box_px
 from src.generator.prompt_page import PAGE_HEIGHT_PT, PAGE_WIDTH_PT, build_content_map, build_ink_map
 from src.ss_simulator.crop import (
     DEFAULT_VIEWER_BG_RGB,
@@ -17,7 +18,7 @@ from src.ss_simulator.crop import (
     compute_final_page_box_px,
     compute_visible_screen_area,
     count_copies_in_rendered_box,
-    select_block_start_indices,
+    filter_block_crop_box,
 )
 from src.ss_simulator.encode import EncodeFormat, SubsamplingName, save_encoded
 from src.ss_simulator.records import (
@@ -26,7 +27,7 @@ from src.ss_simulator.records import (
     DEFAULT_TARGET_MODELS,
     build_screenshot_record,
     compute_file_sha256,
-    get_git_commit_hash,
+    get_git_status,
     load_generator_metadata,
     load_page_blocks_pt,
     load_page_content_boxes_pt,
@@ -86,7 +87,9 @@ def build_scenario_id(params: dict[str, object]) -> str:
 
 def is_scenario_cached(image_path: Path, json_path: Path, expected_pdf_sha256: str,
                        expected_renderer_version: str | None = None,
-                       expected_generator_json_sha256: str | None = None) -> bool:
+                       expected_generator_json_sha256: str | None = None,
+                       expected_scenario_id: str | None = None,
+                       expected_scenario_settings: dict[str, object] | None = None) -> bool:
     if not image_path.exists() or not json_path.exists():
         return False
     try:
@@ -95,14 +98,17 @@ def is_scenario_cached(image_path: Path, json_path: Path, expected_pdf_sha256: s
         return False
     if record.get("source_pdf_sha256") != expected_pdf_sha256:
         return False
-    if expected_generator_json_sha256 is not None:
-        if record.get("generator_json_sha256") != expected_generator_json_sha256:
-            return False
-    if expected_renderer_version is not None:
-        scenario = record.get("scenario")
-        if not isinstance(scenario, dict):
-            return False
-        return scenario.get("renderer_version") == expected_renderer_version
+    if record.get("generator_json_sha256") != expected_generator_json_sha256:
+        return False
+    if expected_scenario_id is not None and record.get("scenario_id") != expected_scenario_id:
+        return False
+    scenario = record.get("scenario")
+    if not isinstance(scenario, dict):
+        return False
+    if expected_renderer_version is not None and scenario.get("renderer_version") != expected_renderer_version:
+        return False
+    if expected_scenario_settings is not None and scenario != expected_scenario_settings:
+        return False
     return True
 
 def load_grid_config(config_path: str | Path) -> ScenarioGridConfig:
@@ -230,6 +236,67 @@ def _resolve_and_validate_generator_json(pdf_path: Path, pdf_sha256: str,
     _, json_sha256 = validate_generator_json(generator_json_path = sidecar, expected_pdf_sha256 = pdf_sha256)
     return sidecar, json_sha256
 
+def _select_page_block_starts(blocks_pt: list[list[float]], block_count: int,
+                              page_width_pt: float, page_height_pt: float,
+                              padding_pt: float, whole_page_height_frac: float,
+                              skip_all_blocks_crop: bool, max_starts: int | None,
+                              seed: int, page_index: int) -> tuple[list[int], list[int], dict[int, str]]:
+    """Choose block start indices once per (page, block_count, seed) in page-point space.
+
+    Keeps the selected questions identical across display scalings, zoom levels, and screen sizes.
+    """
+    if seed < 0 or page_index < 0:
+        raise ValueError("seed and page_index must be non-negative.")
+
+    total_blocks = len(blocks_pt)
+    if block_count <= 0 or total_blocks < block_count:
+        return [], [], {}
+
+    page_valid_starts: list[int] = []
+    page_skipped_reasons: dict[int, str] = {}
+    window_count = total_blocks - block_count + 1
+    for start_idx in range(window_count):
+        selected = blocks_pt[start_idx:start_idx + block_count]
+        x0 = max(0.0, min(b[0] for b in selected) - padding_pt)
+        y0 = max(0.0, min(b[1] for b in selected) - padding_pt)
+        x1 = min(page_width_pt, max(b[2] for b in selected) + padding_pt)
+        y1 = min(page_height_pt, max(b[3] for b in selected) + padding_pt)
+        crop_w_pt = x1 - x0
+        crop_h_pt = y1 - y0
+
+        if crop_w_pt <= 0.0 or crop_h_pt <= 0.0:
+            page_skipped_reasons[start_idx] = "empty_box"
+        elif skip_all_blocks_crop and total_blocks > 1 and block_count >= total_blocks:
+            page_skipped_reasons[start_idx] = "covers_all_blocks"
+        elif crop_h_pt >= page_height_pt * whole_page_height_frac:
+            page_skipped_reasons[start_idx] = "whole_page_height"
+        else:
+            page_valid_starts.append(start_idx)
+
+    if not page_valid_starts:
+        return [], page_valid_starts, page_skipped_reasons
+
+    if max_starts is None or max_starts >= len(page_valid_starts):
+        chosen_starts = list(page_valid_starts)
+    else:
+        if max_starts <= 0:
+            raise ValueError("max_starts must be positive or None.")
+        rng = np.random.default_rng([seed, page_index, block_count])
+        chosen = rng.choice(page_valid_starts, size = max_starts, replace = False)
+        chosen_starts = sorted(int(i) for i in chosen)
+
+    return chosen_starts, page_valid_starts, page_skipped_reasons
+
+def _record_skip(skipped_by_crop: dict[str, dict[str, int]], crop_name: str, reason: str,
+                 count: int = 1) -> None:
+    if count <= 0:
+        return
+    if crop_name not in skipped_by_crop:
+        skipped_by_crop[crop_name] = {}
+    if reason not in skipped_by_crop[crop_name]:
+        skipped_by_crop[crop_name][reason] = 0
+    skipped_by_crop[crop_name][reason] += count
+
 def run_stage1_screenshot(pdf_path: str | Path, output_dir: str | Path, page_index: int = 0,
                           dpi: float = DEFAULT_SNIP_DPI, subpixel_text: bool = True,
                           image_smoothing: bool = True,
@@ -248,6 +315,7 @@ def run_stage1_screenshot(pdf_path: str | Path, output_dir: str | Path, page_ind
         generator_json_path = generator_json_path,
         allow_no_generator_json = allow_no_generator_json,
     )
+    commit_hash, git_dirty = get_git_status()
     page_prompt_copies_pt = load_page_prompt_copies_pt(generator_json_path = resolved_gen_json)
     scaling = round(dpi / BASE_DPI, 4)
 
@@ -270,6 +338,11 @@ def run_stage1_screenshot(pdf_path: str | Path, output_dir: str | Path, page_ind
     else:
         copy_counts = None
 
+    if target_models is not None:
+        resolved_models = list(target_models)
+    else:
+        resolved_models = list(DEFAULT_TARGET_MODELS)
+
     scenario_settings: dict[str, object] = {
         "scaling": scaling,
         "zoom": 1.0,
@@ -277,14 +350,24 @@ def run_stage1_screenshot(pdf_path: str | Path, output_dir: str | Path, page_ind
         "screen_size_px": None,
         "crop_name": "whole_page",
         "crop_position": "center",
+        "crop_padding_pt": SHARED_CROPS["whole_page"].padding_pt,
         "theme": "light",
         "seed": 0,
         "encoding": asdict(EncodingSpec(fmt = "png")),
         "subpixel_text": subpixel_text,
         "image_smoothing": image_smoothing,
         "renderer_version": renderer_version,
+        "target_models": resolved_models,
+        "openai_detail": openai_detail,
+        "gemini_media_resolution": gemini_media_resolution,
     }
-    scenario_id = build_scenario_id(params = {"page_index": page_index, "renderer": renderer.name, **scenario_settings})
+    scenario_id = build_scenario_id(params = {
+        "source_pdf_sha256": pdf_sha256,
+        "generator_json_sha256": gen_json_sha256,
+        "page_index": page_index,
+        "renderer": renderer.name,
+        **scenario_settings,
+    })
     stem = f"{pdf_path.stem}_p{page_index + 1:03d}_{renderer.name}_{int(round(dpi))}dpi_{scenario_id}"
 
     png_path, encode_info = save_encoded(image = limited, output_path = output_dir / f"{stem}.png", dpi = dpi,
@@ -299,6 +382,8 @@ def run_stage1_screenshot(pdf_path: str | Path, output_dir: str | Path, page_ind
                                      generator_json_sha256 = gen_json_sha256,
                                      marker_word = marker_word,
                                      prompt_copy_counts = copy_counts,
+                                     simulator_commit = commit_hash,
+                                     simulator_git_dirty = git_dirty,
                                      target_models = target_models,
                                      openai_detail = openai_detail,
                                      gemini_media_resolution = gemini_media_resolution)
@@ -329,7 +414,7 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
         generator_json_path = generator_json_path,
         allow_no_generator_json = resolved_allow_no_gen,
     )
-    commit_hash = get_git_commit_hash()
+    commit_hash, git_dirty = get_git_status()
     gen_meta = load_generator_metadata(generator_json_path = resolved_gen_json)
     page_content_boxes_pt = load_page_content_boxes_pt(generator_json_path = resolved_gen_json)
     page_blocks_pt = load_page_blocks_pt(generator_json_path = resolved_gen_json)
@@ -346,6 +431,8 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
     render_cache: dict[tuple[int, float, float, tuple[int, int] | None], RenderResult] = {}
     text_box_cache: dict[tuple[int, float, float, tuple[int, int] | None], tuple[int, int, int, int] | None] = {}
     outputs: list[tuple[Path, Path]] = []
+    skipped_by_crop: dict[str, dict[str, int]] = {}
+    target_models_list = list(cfg.target_models)
 
     try:
         renderer_version = renderer.version
@@ -354,6 +441,37 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                 page_w_pt, page_h_pt = page_sizes_pt[page_index]
             else:
                 page_w_pt, page_h_pt = PAGE_WIDTH_PT, PAGE_HEIGHT_PT
+
+            # Choose block start indices once per (page, crop, seed) so scaling/zoom never swaps questions.
+            page_block_choices: dict[tuple[CropName, int], tuple[list[int], list[int]]] = {}
+            for crop_name in cfg.crops:
+                spec = SHARED_CROPS[crop_name]
+                if spec.block_count is None:
+                    continue
+                if resolved_gen_json is None or page_index not in page_blocks_pt:
+                    _record_skip(skipped_by_crop = skipped_by_crop, crop_name = crop_name, reason = "no_blocks_in_json")
+                    continue
+                blocks_pt = page_blocks_pt[page_index]
+                if len(blocks_pt) < spec.block_count:
+                    _record_skip(skipped_by_crop = skipped_by_crop, crop_name = crop_name,
+                                 reason = "insufficient_blocks")
+                    continue
+                for seed in cfg.seeds:
+                    chosen_starts, page_valid_starts, page_skips = _select_page_block_starts(
+                        blocks_pt = blocks_pt,
+                        block_count = spec.block_count,
+                        page_width_pt = page_w_pt,
+                        page_height_pt = page_h_pt,
+                        padding_pt = spec.padding_pt,
+                        whole_page_height_frac = cfg.whole_page_height_frac,
+                        skip_all_blocks_crop = cfg.skip_all_blocks_crop,
+                        max_starts = cfg.max_block_starts,
+                        seed = seed,
+                        page_index = page_index,
+                    )
+                    for reason in page_skips.values():
+                        _record_skip(skipped_by_crop = skipped_by_crop, crop_name = crop_name, reason = reason)
+                    page_block_choices[(crop_name, seed)] = (chosen_starts, page_valid_starts)
 
             for scaling in cfg.scalings:
                 for zoom in cfg.zooms:
@@ -398,22 +516,38 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                     width_px = expected_page_w_px, height_px = expected_page_h_px)
 
                                 for seed in cfg.seeds:
-                                    selected_starts, valid_starts, _ = select_block_start_indices(
-                                        blocks_px = expected_blocks_px,
-                                        block_count = spec.block_count,
-                                        page_width_px = expected_page_w_px,
-                                        page_height_px = expected_page_h_px,
-                                        dpi = effective_dpi,
-                                        padding_pt = spec.padding_pt,
-                                        visible_size_px = visible_size_px,
-                                        whole_page_height_frac = cfg.whole_page_height_frac,
-                                        skip_all_blocks_crop = cfg.skip_all_blocks_crop,
-                                        max_starts = cfg.max_block_starts,
-                                        seed = seed,
-                                        page_index = page_index,
-                                    )
-                                    for start_block in selected_starts:
+                                    if (crop_name, seed) not in page_block_choices:
+                                        continue
+                                    chosen_starts, page_valid_starts = page_block_choices[(crop_name, seed)]
+                                    for start_block in chosen_starts:
+                                        expected_box_px = compute_block_window_box_px(
+                                            blocks_px = expected_blocks_px,
+                                            start_block = start_block,
+                                            block_count = spec.block_count,
+                                            width_px = expected_page_w_px,
+                                            height_px = expected_page_h_px,
+                                            dpi = effective_dpi,
+                                            padding_pt = spec.padding_pt,
+                                        )
+                                        skip_reason = filter_block_crop_box(
+                                            box_px = expected_box_px,
+                                            page_width_px = expected_page_w_px,
+                                            page_height_px = expected_page_h_px,
+                                            block_count = spec.block_count,
+                                            total_blocks = len(expected_blocks_px),
+                                            visible_size_px = visible_size_px,
+                                            whole_page_height_frac = cfg.whole_page_height_frac,
+                                            skip_all_blocks_crop = cfg.skip_all_blocks_crop,
+                                        )
+                                        if skip_reason is not None:
+                                            _record_skip(skipped_by_crop = skipped_by_crop, crop_name = crop_name,
+                                                         reason = skip_reason)
+                                            continue
+
                                         block_indices = list(range(start_block, start_block + spec.block_count))
+                                        used_blocks_pt = [
+                                            [round(float(v), 4) for v in blocks_pt[i]] for i in block_indices
+                                        ]
                                         for theme in cfg.themes:
                                             for enc in cfg.encodings:
                                                 scenario_settings: dict[str, object] = {
@@ -426,9 +560,13 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                                     "browser_toolbar_height_100_px": cfg.browser_toolbar_height_100_px,
                                                     "browser_side_chrome_100_px": cfg.browser_side_chrome_100_px,
                                                     "crop_name": crop_name,
+                                                    "crop_padding_pt": spec.padding_pt,
                                                     "block_count": spec.block_count,
                                                     "start_block": start_block,
                                                     "block_indices": block_indices,
+                                                    "blocks_pt": used_blocks_pt,
+                                                    "whole_page_height_frac": cfg.whole_page_height_frac,
+                                                    "skip_all_blocks_crop": cfg.skip_all_blocks_crop,
                                                     "theme": theme,
                                                     "seed": seed,
                                                     "encoding": asdict(enc),
@@ -436,8 +574,13 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                                     "subpixel_text": cfg.subpixel_text,
                                                     "image_smoothing": cfg.image_smoothing,
                                                     "renderer_version": renderer_version,
+                                                    "target_models": target_models_list,
+                                                    "openai_detail": cfg.openai_detail,
+                                                    "gemini_media_resolution": cfg.gemini_media_resolution,
                                                 }
                                                 scenario_id = build_scenario_id(params = {
+                                                    "source_pdf_sha256": pdf_sha256,
+                                                    "generator_json_sha256": gen_json_sha256,
                                                     "page_index": page_index,
                                                     "renderer": renderer.name,
                                                     **scenario_settings,
@@ -454,7 +597,9 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                                         image_path = img_path, json_path = json_path,
                                                         expected_pdf_sha256 = pdf_sha256,
                                                         expected_renderer_version = renderer_version,
-                                                        expected_generator_json_sha256 = gen_json_sha256):
+                                                        expected_generator_json_sha256 = gen_json_sha256,
+                                                        expected_scenario_id = scenario_id,
+                                                        expected_scenario_settings = scenario_settings):
                                                     outputs.append((img_path, json_path))
                                                     continue
 
@@ -469,10 +614,15 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                                 cropped, crop_info = apply_crop(
                                                     image = themed, spec = spec, dpi = effective_dpi,
                                                     blocks_pt = blocks_pt, start_block = start_block,
-                                                    valid_start_blocks = valid_starts, seed = seed)
+                                                    valid_start_blocks = page_valid_starts, seed = seed)
                                                 if visible_size_px is not None:
-                                                    if (cropped.shape[1] > visible_size_px[0]
-                                                            or cropped.shape[0] > visible_size_px[1]):
+                                                    if cropped.shape[1] > visible_size_px[0]:
+                                                        _record_skip(skipped_by_crop = skipped_by_crop,
+                                                                     crop_name = crop_name, reason = "too_wide")
+                                                        continue
+                                                    if cropped.shape[0] > visible_size_px[1]:
+                                                        _record_skip(skipped_by_crop = skipped_by_crop,
+                                                                     crop_name = crop_name, reason = "too_tall")
                                                         continue
 
                                                 limited, screen_info = apply_screen_limit(
@@ -504,6 +654,7 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                                     generator_metadata = gen_meta, marker_word = marker_word,
                                                     prompt_copy_counts = copy_counts,
                                                     simulator_commit = commit_hash,
+                                                    simulator_git_dirty = git_dirty,
                                                     target_models = cfg.target_models,
                                                     openai_detail = cfg.openai_detail,
                                                     gemini_media_resolution = cfg.gemini_media_resolution)
@@ -521,12 +672,19 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                             else:
                                 viewer_margin_px = 0
 
+                            if viewer_margin_px > 0:
+                                viewer_bg_json: list[int] | None = list(DEFAULT_VIEWER_BG_RGB)
+                            else:
+                                viewer_bg_json = None
+
                             page_box_pt: list[float] | None = None
                             tight_box_source: str | None = None
                             if crop_name == "tight_text":
                                 if resolved_gen_json is not None and page_index in page_content_boxes_pt:
                                     page_box_pt = page_content_boxes_pt[page_index]
                                     if page_box_pt is None:
+                                        _record_skip(skipped_by_crop = skipped_by_crop, crop_name = crop_name,
+                                                     reason = "no_content_box")
                                         continue
                                     tight_box_source = "generator_json"
                                 else:
@@ -552,19 +710,29 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                                 "browser_side_chrome_100_px": cfg.browser_side_chrome_100_px,
                                                 "crop_name": crop_name,
                                                 "crop_position": pos,
+                                                "crop_padding_pt": spec.padding_pt,
                                                 "theme": theme,
                                                 "seed": seed,
                                                 "encoding": asdict(enc),
                                                 "viewer_margin_px": viewer_margin_px,
+                                                "viewer_bg_rgb": viewer_bg_json,
                                                 "subpixel_text": cfg.subpixel_text,
                                                 "image_smoothing": cfg.image_smoothing,
                                                 "renderer_version": renderer_version,
+                                                "target_models": target_models_list,
+                                                "openai_detail": cfg.openai_detail,
+                                                "gemini_media_resolution": cfg.gemini_media_resolution,
                                             }
+                                            if crop_name == "half_page":
+                                                scenario_settings["crop_width_frac"] = spec.width_frac
+                                                scenario_settings["crop_height_frac"] = spec.height_frac
                                             if crop_name == "tight_text":
                                                 scenario_settings["content_box_source"] = tight_box_source
                                                 scenario_settings["content_box_pt"] = page_box_pt
 
                                             scenario_id = build_scenario_id(params = {
+                                                "source_pdf_sha256": pdf_sha256,
+                                                "generator_json_sha256": gen_json_sha256,
                                                 "page_index": page_index,
                                                 "renderer": renderer.name,
                                                 **scenario_settings,
@@ -581,7 +749,9 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                                     image_path = img_path, json_path = json_path,
                                                     expected_pdf_sha256 = pdf_sha256,
                                                     expected_renderer_version = renderer_version,
-                                                    expected_generator_json_sha256 = gen_json_sha256):
+                                                    expected_generator_json_sha256 = gen_json_sha256,
+                                                    expected_scenario_id = scenario_id,
+                                                    expected_scenario_settings = scenario_settings):
                                                 outputs.append((img_path, json_path))
                                                 continue
 
@@ -598,6 +768,8 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                                         rendered_rgb = rendered.image)
                                                 text_box_px = text_box_cache[cache_key]
                                                 if text_box_px is None:
+                                                    _record_skip(skipped_by_crop = skipped_by_crop,
+                                                                 crop_name = crop_name, reason = "empty_text_box")
                                                     continue
 
                                             themed, theme_info = apply_theme(image = rendered.image, theme = theme)
@@ -635,6 +807,7 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                                 generator_metadata = gen_meta, marker_word = marker_word,
                                                 prompt_copy_counts = copy_counts,
                                                 simulator_commit = commit_hash,
+                                                simulator_git_dirty = git_dirty,
                                                 target_models = cfg.target_models,
                                                 openai_detail = cfg.openai_detail,
                                                 gemini_media_resolution = cfg.gemini_media_resolution)
@@ -642,6 +815,25 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                             outputs.append((saved_img, saved_json))
     finally:
         renderer.close()
+
+    if skipped_by_crop:
+        summary_parts: list[str] = []
+        for c_name, reasons in sorted(skipped_by_crop.items()):
+            r_text = ", ".join(f"{r}={n}" for r, n in sorted(reasons.items()))
+            summary_parts.append(f"{c_name} ({r_text})")
+        warnings.warn(
+            f"Skipped crops for {pdf_path.as_posix()}: " + "; ".join(summary_parts),
+            RuntimeWarning,
+            stacklevel = 2,
+        )
+
+    if not outputs:
+        warnings.warn(
+            f"run_scenario_grid produced 0 screenshots for {pdf_path.as_posix()} "
+            f"(requested crops: {cfg.crops}).",
+            RuntimeWarning,
+            stacklevel = 2,
+        )
 
     return outputs
 

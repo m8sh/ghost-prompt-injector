@@ -75,12 +75,20 @@ def compute_file_sha256(path: str | Path) -> str:
             h.update(chunk)
     return h.hexdigest()
 
-def get_git_commit_hash() -> str | None:
+def get_git_status() -> tuple[str | None, bool | None]:
     try:
-        out = subprocess.check_output(["git", "rev-parse", "HEAD"], stderr = subprocess.DEVNULL, text = True)
-        return out.strip()
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], stderr = subprocess.DEVNULL,
+                                         text = True).strip()
+        status_out = subprocess.check_output(["git", "status", "--porcelain"], stderr = subprocess.DEVNULL,
+                                             text = True)
+        dirty = bool(status_out.strip())
+        return commit, dirty
     except (OSError, subprocess.SubprocessError):
-        return None
+        return None, None
+
+def get_git_commit_hash() -> str | None:
+    commit, _ = get_git_status()
+    return commit
 
 def validate_generator_json(generator_json_path: str | Path,
                             expected_pdf_sha256: str) -> tuple[dict[str, object], str]:
@@ -534,6 +542,7 @@ def build_screenshot_record(pdf_path: str | Path, image_path: str | Path, render
                             marker_word: str | None = None,
                             prompt_copy_counts: dict[str, int | None] | None = None,
                             simulator_commit: str | None = None,
+                            simulator_git_dirty: bool | None = None,
                             target_models: tuple[str, ...] | list[str] | None = None,
                             openai_detail: str | None = DEFAULT_OPENAI_DETAIL,
                             gemini_media_resolution: str = DEFAULT_GEMINI_MEDIA_RESOLUTION) -> dict[str, object]:
@@ -561,10 +570,11 @@ def build_screenshot_record(pdf_path: str | Path, image_path: str | Path, render
         final_w = int(render_result.image.shape[1])
         final_h = int(render_result.image.shape[0])
 
-    if simulator_commit is not None:
+    if simulator_commit is not None or simulator_git_dirty is not None:
         commit = simulator_commit
+        git_dirty = simulator_git_dirty
     else:
-        commit = get_git_commit_hash()
+        commit, git_dirty = get_git_status()
 
     if generator_json_path is not None:
         gen_json_p = Path(generator_json_path)
@@ -611,6 +621,7 @@ def build_screenshot_record(pdf_path: str | Path, image_path: str | Path, render
         "screen": screen_info,
         "encode": encode_info,
         "simulator_commit": commit,
+        "simulator_git_dirty": git_dirty,
         "environment": {
             "python": sys.version.split()[0],
             "platform": platform.platform(),
