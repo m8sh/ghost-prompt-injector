@@ -325,7 +325,7 @@ def _build_prompt_tile_parts(prompt: str, page_width_px: int, page_height_px: in
                                              target_crop = config.target_crop)
     max_text_w = (crop_w - spacing_x_px) // 2
     if max_text_w <= 0:
-        raise ValueError()
+        raise ValueError(f"Prompt tile width budget is non-positive (crop_w={crop_w}px, spacing_x={spacing_x_px}px).")
 
     line_spacing_px = max(1, int(round(font_size_px * config.line_spacing_ratio)))
     font = load_font(font_size = font_size_px, font_path = font_path)
@@ -410,7 +410,8 @@ def _build_prompt_tile_parts(prompt: str, page_width_px: int, page_height_px: in
     tile_w = block.width + spacing_x_px
     tile_h = block.height + spacing_y_px
     if tile_w + block.width > crop_w or tile_h + block.height > crop_h:
-        raise ValueError()
+        raise ValueError(f"Prompt tile ({tile_w}x{tile_h}px, block {block.width}x{block.height}px) is too large "
+            f"for target crop '{config.target_crop}' ({crop_w}x{crop_h}px) at {font_size_pt:.2f}pt.")
 
     pad_x = spacing_x_px // 2
     pad_y = spacing_y_px // 2

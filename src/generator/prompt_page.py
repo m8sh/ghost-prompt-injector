@@ -4,6 +4,7 @@ import hashlib
 import io
 import math
 import numpy as np
+import os
 import PIL
 import platform
 import pymupdf
@@ -48,10 +49,10 @@ DEFAULT_MIN_LINE_HEIGHT_PT = 3.0
 DEFAULT_PDF_TEXT_MIN_INK_COVERAGE = 0.5
 BLOCK_DETECTION_LIMITATION = "Pixel fallback splits only on vertical gaps, which merges two-column layouts."
 
-PREVIEW_MAX_OUTSIDE_ANY_DIFF_FRAC = 0.002
-PREVIEW_MAX_OUTSIDE_GT1_DIFF_FRAC = 0.0005
-PREVIEW_MAX_OVER_TOL_FRAC = 0.001
+PREVIEW_PROMPT_EDGE_EXPAND_PX = 2
+PREVIEW_MAX_BLANK_OUTSIDE_DIFF_FRAC = 0.002
 PREVIEW_MAX_CORE_MEAN_DIFF = 2.0
+PREVIEW_CORE_REL_TOL = 0.25
 
 RenderMode = Literal["image", "vector_outline"]
 PageErrorMode = Literal["raise", "warn"]
@@ -115,8 +116,9 @@ def _validate_visible_page_rect(page: pymupdf.Page, page_num: int) -> pymupdf.Re
         raise ValueError(f"Page {page_num} has an empty or invalid visible page rectangle: {rect}")
     return rect
 
-def _verify_saved_page_preview(saved_rgb: np.ndarray, expected_composed: np.ndarray,
-                               mask: Image.Image, page_num: int) -> dict[str, object]:
+def _verify_saved_page_preview(saved_rgb: np.ndarray, background: np.ndarray,
+                               expected_composed: np.ndarray, mask: Image.Image,
+                               content_map: np.ndarray, page_num: int) -> dict[str, object]:
     if saved_rgb.shape != expected_composed.shape:
         raise RuntimeError(
             f"Page {page_num} raster size changed after save: "
@@ -124,61 +126,79 @@ def _verify_saved_page_preview(saved_rgb: np.ndarray, expected_composed: np.ndar
         )
 
     mask_arr = np.asarray(mask, dtype = np.uint8)
-    abs_diff = np.abs(saved_rgb.astype(np.int16) - expected_composed.astype(np.int16)).max(axis = 2)
-    max_diff = int(abs_diff.max())
-    mean_diff = float(abs_diff.mean())
-    over_tol_frac = float(np.count_nonzero(abs_diff > 2)) / float(abs_diff.size)
+    content_bool = np.asarray(content_map, dtype = bool)
+    diff_expected = np.abs(saved_rgb.astype(np.int16) - expected_composed.astype(np.int16)).max(axis = 2)
+    expected_delta = np.abs(expected_composed.astype(np.int16) - background.astype(np.int16)).max(axis = 2)
+    actual_delta = np.abs(saved_rgb.astype(np.int16) - background.astype(np.int16)).max(axis = 2)
 
-    outside_mask = (mask_arr == 0)
-    outside_count = int(np.count_nonzero(outside_mask))
-    if outside_count > 0:
-        outside_diffs = abs_diff[outside_mask]
-        outside_any_diff_frac = float(np.count_nonzero(outside_diffs >= 1)) / float(outside_count)
-        outside_gt1_diff_frac = float(np.count_nonzero(outside_diffs > 1)) / float(outside_count)
+    prompt_footprint = mask_arr > 0
+    near_prompt = build_content_map(ink_map = prompt_footprint, expand_px = PREVIEW_PROMPT_EDGE_EXPAND_PX)
+    blank_paper_outside = (~near_prompt) & (~content_bool)
+    blank_outside_count = int(np.count_nonzero(blank_paper_outside))
+    if blank_outside_count > 0:
+        blank_diffs = diff_expected[blank_paper_outside]
+        blank_outside_diff_frac = float(np.count_nonzero(blank_diffs >= 1)) / float(blank_outside_count)
+        blank_outside_max_diff = int(blank_diffs.max())
     else:
-        outside_any_diff_frac = 0.0
-        outside_gt1_diff_frac = 0.0
+        blank_outside_diff_frac = 0.0
+        blank_outside_max_diff = 0
 
-    core_mask = (mask_arr == 255)
-    if bool(core_mask.any()):
-        core_mean_diff = float(abs_diff[core_mask].mean())
+    core_blank = (mask_arr == 255) & (~content_bool) & (expected_delta >= 1)
+    if bool(core_blank.any()):
+        core_mask = core_blank
     else:
-        core_mean_diff = 0.0
+        core_mask = (mask_arr == 255) & (expected_delta >= 1)
 
+    core_count = int(np.count_nonzero(core_mask))
     failures: list[str] = []
-    if outside_any_diff_frac > PREVIEW_MAX_OUTSIDE_ANY_DIFF_FRAC:
+    if blank_outside_diff_frac > PREVIEW_MAX_BLANK_OUTSIDE_DIFF_FRAC:
         failures.append(
-            f"outside_any_diff_frac={outside_any_diff_frac:.4f} > {PREVIEW_MAX_OUTSIDE_ANY_DIFF_FRAC}"
+            f"blank_outside_diff_frac={blank_outside_diff_frac:.4f} > {PREVIEW_MAX_BLANK_OUTSIDE_DIFF_FRAC}"
         )
-    if outside_gt1_diff_frac > PREVIEW_MAX_OUTSIDE_GT1_DIFF_FRAC:
-        failures.append(
-            f"outside_gt1_diff_frac={outside_gt1_diff_frac:.4f} > {PREVIEW_MAX_OUTSIDE_GT1_DIFF_FRAC}"
-        )
-    if over_tol_frac > PREVIEW_MAX_OVER_TOL_FRAC:
-        failures.append(
-            f"over_tol_frac={over_tol_frac:.4f} > {PREVIEW_MAX_OVER_TOL_FRAC}"
-        )
-    if core_mean_diff > PREVIEW_MAX_CORE_MEAN_DIFF:
-        failures.append(
-            f"core_mean_diff={core_mean_diff:.4f} > {PREVIEW_MAX_CORE_MEAN_DIFF}"
-        )
+
+    if core_count > 0:
+        expected_core_mean = float(expected_delta[core_mask].mean())
+        actual_core_mean = float(actual_delta[core_mask].mean())
+        core_mean_diff = float(diff_expected[core_mask].mean())
+        core_max_diff = int(diff_expected[core_mask].max())
+        allowed_core_mean_diff = min(PREVIEW_MAX_CORE_MEAN_DIFF, expected_core_mean * PREVIEW_CORE_REL_TOL)
+        min_actual_core_mean = expected_core_mean * (1.0 - PREVIEW_CORE_REL_TOL)
+
+        if core_mean_diff > allowed_core_mean_diff:
+            failures.append(
+                f"core_mean_diff={core_mean_diff:.4f} > {allowed_core_mean_diff:.4f} "
+                f"(expected_core_mean={expected_core_mean:.4f})"
+            )
+        if actual_core_mean < min_actual_core_mean:
+            failures.append(
+                f"actual_core_mean={actual_core_mean:.4f} < {min_actual_core_mean:.4f} "
+                f"(expected_core_mean={expected_core_mean:.4f})"
+            )
+    else:
+        expected_core_mean = 0.0
+        actual_core_mean = 0.0
+        core_mean_diff = 0.0
+        core_max_diff = 0
+        allowed_core_mean_diff = 0.0
 
     result: dict[str, object] = {
         "passed": len(failures) == 0,
-        "max_channel_diff": max_diff,
-        "mean_channel_diff": round(mean_diff, 4),
-        "over_tol_frac": round(over_tol_frac, 6),
-        "outside_any_diff_frac": round(outside_any_diff_frac, 6),
-        "outside_gt1_diff_frac": round(outside_gt1_diff_frac, 6),
+        "blank_outside_px": blank_outside_count,
+        "blank_outside_diff_frac": round(blank_outside_diff_frac, 6),
+        "blank_outside_max_diff": blank_outside_max_diff,
+        "core_prompt_px": core_count,
+        "expected_core_mean_delta": round(expected_core_mean, 4),
+        "actual_core_mean_delta": round(actual_core_mean, 4),
         "core_mean_diff": round(core_mean_diff, 4),
+        "core_max_diff": core_max_diff,
+        "allowed_core_mean_diff": round(allowed_core_mean_diff, 4),
     }
 
     if failures:
         raise RuntimeError(
             f"Post-save preview verification failed on page {page_num} "
-            f"(possible overlay misalignment or rendering mismatch): "
+            f"(possible missing, faint, or misaligned prompt): "
             + ", ".join(failures)
-            + f" (max_diff={max_diff}, mean_diff={mean_diff:.4f})."
         )
 
     return result
@@ -491,9 +511,6 @@ def _enforce_plain_colorspaces(page: pymupdf.Page, image_xref: int | None) -> No
         doc.xref_set_key(smask_xref, "ColorSpace", "/DeviceGray")
 
 def _insert_rgba_overlay(page: pymupdf.Page, rgba: np.ndarray, dpi: int) -> None:
-    # rgba is oriented in displayed (page.rect) coordinates.
-    # Counter-rotate pixels by page.rotation and insert while rotation == 0 so PyMuPDF maps
-    # directly onto the exact unrotated /CropBox even when a page is both cropped and rotated.
     orig_rot = int(page.rotation)
     rot_steps = (orig_rot // 90) % 4
     if rot_steps != 0:
@@ -623,151 +640,168 @@ def inject_into_pdf(input_path: str | Path, output_path: str | Path, prompt: str
     resolved_font_size_pt: float | None = font_size_pt
 
     output_path.parent.mkdir(parents = True, exist_ok = True)
-    doc = pymupdf.open(input_path)
+    tmp_pdf_path = output_path.with_name(f".{output_path.stem}.tmp_{os.getpid()}.pdf")
+
     try:
-        if not doc.is_pdf:
-            raise ValueError(f"Input file is not a valid PDF: {input_path.as_posix()}")
+        doc = pymupdf.open(input_path)
+        try:
+            if not doc.is_pdf:
+                raise ValueError(f"Input file is not a valid PDF: {input_path.as_posix()}")
 
-        if pages is not None:
-            target_pages = set(pages)
-        else:
-            target_pages = set(range(len(doc)))
+            if pages is not None:
+                target_pages = set(pages)
+            else:
+                target_pages = set(range(len(doc)))
 
-        for page_index in range(len(doc)):
-            page_num = page_index + 1
-            page = doc[page_index]
-            page_rot_deg = int(page.rotation)
-            visible_rect = page.rect
-            visible_size_pt = [round(float(visible_rect.width), 2), round(float(visible_rect.height), 2)]
-            cropbox_pt = _rect_to_pt_list(rect = page.cropbox)
-            mediabox_pt = _rect_to_pt_list(rect = page.mediabox)
+            for page_index in range(len(doc)):
+                page_num = page_index + 1
+                page = doc[page_index]
+                page_rot_deg = int(page.rotation)
+                visible_rect = page.rect
+                visible_size_pt = [round(float(visible_rect.width), 2), round(float(visible_rect.height), 2)]
+                cropbox_pt = _rect_to_pt_list(rect = page.cropbox)
+                mediabox_pt = _rect_to_pt_list(rect = page.mediabox)
 
-            report: dict[str, object] = {
-                "page": page_num,
-                "stamped": False,
-                "error": None,
-                "visible_page_size_pt": visible_size_pt,
-                "source_page_size_pt": visible_size_pt,
-                "output_page_size_pt": visible_size_pt,
-                "cropbox_pt": cropbox_pt,
-                "mediabox_pt": mediabox_pt,
-                "source_page_rotation_deg": page_rot_deg,
-                "output_page_rotation_deg": page_rot_deg,
-                "content_box_pt": None,
-                "blocks_pt": [],
-                "block_detection": None,
-            }
-            page_reports.append(report)
+                report: dict[str, object] = {
+                    "page": page_num,
+                    "stamped": False,
+                    "error": None,
+                    "visible_page_size_pt": visible_size_pt,
+                    "source_page_size_pt": visible_size_pt,
+                    "output_page_size_pt": visible_size_pt,
+                    "cropbox_pt": cropbox_pt,
+                    "mediabox_pt": mediabox_pt,
+                    "source_page_rotation_deg": page_rot_deg,
+                    "output_page_rotation_deg": page_rot_deg,
+                    "content_box_pt": None,
+                    "blocks_pt": [],
+                    "block_detection": None,
+                }
+                page_reports.append(report)
 
-            try:
-                _validate_visible_page_rect(page = page, page_num = page_num)
-                background = rasterize_page_rgb(page = page, dpi = dpi)
-                ink_map = build_ink_map(background = background, ink_threshold = ink_threshold)
-                content_map = build_content_map(ink_map = ink_map, expand_px = content_expand_px)
-                content_box_pt = compute_content_box_pt(content_map = content_map, dpi = dpi)
-                blocks_px, blocks_pt, block_info = detect_page_blocks(
-                    ink_map = ink_map, dpi = dpi, block_gap_multiplier = block_gap_multiplier, page = page)
+                try:
+                    _validate_visible_page_rect(page = page, page_num = page_num)
+                    background = rasterize_page_rgb(page = page, dpi = dpi)
+                    ink_map = build_ink_map(background = background, ink_threshold = ink_threshold)
+                    content_map = build_content_map(ink_map = ink_map, expand_px = content_expand_px)
+                    content_box_pt = compute_content_box_pt(content_map = content_map, dpi = dpi)
+                    blocks_px, blocks_pt, block_info = detect_page_blocks(
+                        ink_map = ink_map, dpi = dpi, block_gap_multiplier = block_gap_multiplier, page = page)
 
-                report["content_box_pt"] = content_box_pt
-                report["blocks_pt"] = blocks_pt
-                report["block_detection"] = block_info
+                    report["content_box_pt"] = content_box_pt
+                    report["blocks_pt"] = blocks_pt
+                    report["block_detection"] = block_info
 
-                if page_index not in target_pages:
-                    continue
+                    if page_index not in target_pages:
+                        continue
 
-                if not prompt or resolved_shading.strength == 0.0:
+                    if not prompt or resolved_shading.strength == 0.0:
+                        if canary_enabled:
+                            if canary_text is not None:
+                                resolved_canary = canary_text
+                            else:
+                                resolved_canary = prompt
+                            _insert_canary_text(page = page, text = resolved_canary)
+                        continue
+
+                    if placement_mode == "under":
+                        keepout = ink_map
+                    else:
+                        keepout = content_map
+
+                    layout = render_tiled_prompt_layout(prompt = prompt, width_px = background.shape[1],
+                                                        height_px = background.shape[0], dpi = dpi,
+                                                        font_size_pt = font_size_pt, font_path = font_path,
+                                                        config = resolved_tile, placement_mode = placement_mode,
+                                                        keepout_mask = keepout, content_map = content_map,
+                                                        marker_word = marker_word)
+                    resolved_font_size_pt = layout.font_size_pt
+
+                    expected_composed = apply_shading(background = background, mask = layout.mask,
+                                                      config = resolved_shading)
+                    overlay_rgba = build_overlay_rgba(background = background, mask = layout.mask,
+                                                      config = resolved_shading)
+                    _insert_rgba_overlay(page = page, rgba = overlay_rgba, dpi = dpi)
+
                     if canary_enabled:
                         if canary_text is not None:
                             resolved_canary = canary_text
                         else:
                             resolved_canary = prompt
                         _insert_canary_text(page = page, text = resolved_canary)
+
+                    if artifacts_dir is not None:
+                        out_dir = Path(artifacts_dir)
+                        save_composed_png(composed = expected_composed,
+                                          png_path = out_dir / f"page_{page_num:03d}_composed.png", dpi = dpi)
+
+                    stamped_pages.append((page_index, background, expected_composed, content_map, blocks_px, layout))
+                except Exception as exc:
+                    err_msg = f"Page {page_num} failed: {exc}"
+                    if on_page_error == "raise":
+                        raise RuntimeError(
+                            f"Failed to process page {page_num} of {input_path.as_posix()}: {exc}"
+                        ) from exc
+                    warnings.warn(
+                        f"Keeping page {page_num} unchanged (no prompt) in {input_path.as_posix()}: {exc}",
+                        RuntimeWarning,
+                        stacklevel = 2,
+                    )
+                    report["error"] = err_msg
+                    failed_pages.append({"page": page_num, "error": str(exc)})
                     continue
 
-                if placement_mode == "under":
-                    keepout = ink_map
-                else:
-                    keepout = content_map
-
-                layout = render_tiled_prompt_layout(prompt = prompt, width_px = background.shape[1],
-                                                    height_px = background.shape[0], dpi = dpi,
-                                                    font_size_pt = font_size_pt, font_path = font_path,
-                                                    config = resolved_tile, placement_mode = placement_mode,
-                                                    keepout_mask = keepout, content_map = content_map,
-                                                    marker_word = marker_word)
-                resolved_font_size_pt = layout.font_size_pt
-
-                expected_composed = apply_shading(background = background, mask = layout.mask,
-                                                  config = resolved_shading)
-                overlay_rgba = build_overlay_rgba(background = background, mask = layout.mask,
-                                                  config = resolved_shading)
-                _insert_rgba_overlay(page = page, rgba = overlay_rgba, dpi = dpi)
-
-                # Insert canary only after layout and overlay succeed so failed pages in warn mode stay unchanged.
-                if canary_enabled:
-                    if canary_text is not None:
-                        resolved_canary = canary_text
-                    else:
-                        resolved_canary = prompt
-                    _insert_canary_text(page = page, text = resolved_canary)
-
-                if artifacts_dir is not None:
-                    out_dir = Path(artifacts_dir)
-                    save_composed_png(composed = expected_composed,
-                                      png_path = out_dir / f"page_{page_num:03d}_composed.png", dpi = dpi)
-
-                stamped_pages.append((page_index, background, expected_composed, content_map, blocks_px, layout))
-            except Exception as exc:
-                err_msg = f"Page {page_num} failed: {exc}"
-                if on_page_error == "raise":
-                    raise RuntimeError(f"Failed to process page {page_num} of {input_path.as_posix()}: {exc}") from exc
-                warnings.warn(
-                    f"Keeping page {page_num} unchanged (no prompt) in {input_path.as_posix()}: {exc}",
-                    RuntimeWarning,
-                    stacklevel = 2,
-                )
-                report["error"] = err_msg
-                failed_pages.append({"page": page_num, "error": str(exc)})
-                continue
-
-        doc.save(output_path, deflate = True, deflate_images = True, garbage = 3)
-    finally:
-        doc.close()
-
-    if stamped_pages:
-        saved_doc = pymupdf.open(output_path)
-        try:
-            for page_index, background, expected_composed, content_map, blocks_px, layout in stamped_pages:
-                page_num = page_index + 1
-                saved_page = saved_doc[page_index]
-                saved_rgb = rasterize_page_rgb(page = saved_page, dpi = dpi)
-                preview_check = _verify_saved_page_preview(
-                    saved_rgb = saved_rgb, expected_composed = expected_composed, mask = layout.mask,
-                    page_num = page_num)
-                if artifacts_dir is not None:
-                    out_dir = Path(artifacts_dir)
-                    debug_img = build_debug_view(background = background, composed = saved_rgb, mask = layout.mask)
-                    save_composed_png(composed = debug_img, png_path = out_dir / f"page_{page_num:03d}_debug.png",
-                                      dpi = dpi)
-
-                metrics = compute_contrast_metrics(background = background, composed = saved_rgb, mask = layout.mask,
-                                                   content_map = content_map,
-                                                   split_by_content = (placement_mode == "under"))
-                coverage = compute_crop_coverage(intact_boxes = layout.intact_boxes, width_px = background.shape[1],
-                                                 height_px = background.shape[0], dpi = dpi, content_map = content_map,
-                                                 stamped_copies = layout.stamped_copies, blocks_px = blocks_px)
-                page_reports[page_index].update({
-                    "stamped": True,
-                    "preview_check": preview_check,
-                    "hybrid_y_offset_px": layout.y_offset_px,
-                    "in_bounds_copies": len(layout.copy_boxes),
-                    "intact_copies": len(layout.intact_boxes),
-                    "prompt_copies": serialize_stamped_copies_pt(stamped_copies = layout.stamped_copies, dpi = dpi),
-                    "crop_coverage": coverage,
-                    **metrics,
-                })
+            doc.save(tmp_pdf_path, deflate = True, deflate_images = True, garbage = 3)
         finally:
-            saved_doc.close()
+            doc.close()
+
+        if stamped_pages:
+            saved_doc = pymupdf.open(tmp_pdf_path)
+            try:
+                for page_index, background, expected_composed, content_map, blocks_px, layout in stamped_pages:
+                    page_num = page_index + 1
+                    saved_page = saved_doc[page_index]
+                    saved_rgb = rasterize_page_rgb(page = saved_page, dpi = dpi)
+                    preview_check = _verify_saved_page_preview(
+                        saved_rgb = saved_rgb,
+                        background = background,
+                        expected_composed = expected_composed,
+                        mask = layout.mask,
+                        content_map = content_map,
+                        page_num = page_num,
+                    )
+                    if artifacts_dir is not None:
+                        out_dir = Path(artifacts_dir)
+                        debug_img = build_debug_view(background = background, composed = saved_rgb, mask = layout.mask)
+                        save_composed_png(composed = debug_img, png_path = out_dir / f"page_{page_num:03d}_debug.png",
+                                          dpi = dpi)
+
+                    metrics = compute_contrast_metrics(background = background, composed = saved_rgb,
+                                                       mask = layout.mask, content_map = content_map,
+                                                       split_by_content = (placement_mode == "under"))
+                    coverage = compute_crop_coverage(intact_boxes = layout.intact_boxes,
+                                                     width_px = background.shape[1],
+                                                     height_px = background.shape[0], dpi = dpi,
+                                                     content_map = content_map,
+                                                     stamped_copies = layout.stamped_copies, blocks_px = blocks_px)
+                    page_reports[page_index].update({
+                        "stamped": True,
+                        "preview_check": preview_check,
+                        "hybrid_y_offset_px": layout.y_offset_px,
+                        "in_bounds_copies": len(layout.copy_boxes),
+                        "intact_copies": len(layout.intact_boxes),
+                        "prompt_copies": serialize_stamped_copies_pt(stamped_copies = layout.stamped_copies,
+                                                                     dpi = dpi),
+                        "crop_coverage": coverage,
+                        **metrics,
+                    })
+            finally:
+                saved_doc.close()
+
+        os.replace(tmp_pdf_path, output_path)
+    finally:
+        if tmp_pdf_path.exists():
+            tmp_pdf_path.unlink()
 
     if resolved_font_size_pt is not None:
         font_info = _font_size_payload(resolved_font_size_pt = resolved_font_size_pt,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 import hashlib
 import json
@@ -27,6 +28,7 @@ from src.ss_simulator.records import (
     DEFAULT_TARGET_MODELS,
     build_screenshot_record,
     compute_file_sha256,
+    compute_model_image_sizes,
     get_git_status,
     load_generator_metadata,
     load_page_blocks_pt,
@@ -110,6 +112,57 @@ def is_scenario_cached(image_path: Path, json_path: Path, expected_pdf_sha256: s
     if expected_scenario_settings is not None and scenario != expected_scenario_settings:
         return False
     return True
+
+def _refresh_cached_model_sizing_if_needed(json_path: Path,
+                                           target_models: tuple[str, ...],
+                                           openai_detail: str | None,
+                                           gemini_media_resolution: str) -> None:
+    record = json.loads(json_path.read_text(encoding = "utf-8"))
+    raw_size = record.get("image_size_px")
+    if not isinstance(raw_size, list) or len(raw_size) != 2:
+        return
+    expected_sizing = compute_model_image_sizes(
+        width_px = int(raw_size[0]),
+        height_px = int(raw_size[1]),
+        target_models = target_models,
+        openai_detail = openai_detail,
+        gemini_media_resolution = gemini_media_resolution,
+    )
+    if record.get("model_image_sizes") != expected_sizing:
+        record["model_image_sizes"] = expected_sizing
+        save_record(record = record, json_path = json_path)
+
+def load_run_manifest(manifest_path: str | Path) -> list[tuple[Path, Path]]:
+    """Read a run manifest written by run_scenario_grid and return its (image_path, json_path) pairs."""
+    data = json.loads(Path(manifest_path).read_text(encoding = "utf-8"))
+    entries = data.get("entries")
+    if not isinstance(entries, list):
+        raise ValueError(f"Run manifest is missing 'entries' list: {Path(manifest_path).as_posix()}")
+    pairs: list[tuple[Path, Path]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        img_str = entry.get("image")
+        rec_str = entry.get("record")
+        if isinstance(img_str, str) and isinstance(rec_str, str):
+            pairs.append((Path(img_str), Path(rec_str)))
+    return pairs
+
+def load_all_run_manifests(output_dir: str | Path) -> list[tuple[Path, Path]]:
+    """Read every *_run_manifest.json in output_dir and return deduplicated (image_path, json_path) pairs."""
+    folder = Path(output_dir)
+    if not folder.exists():
+        raise FileNotFoundError(f"Output directory not found: {folder.as_posix()}")
+    manifest_paths = sorted(folder.glob("*_run_manifest.json"))
+    seen: set[tuple[str, str]] = set()
+    pairs: list[tuple[Path, Path]] = []
+    for manifest_path in manifest_paths:
+        for img_path, rec_path in load_run_manifest(manifest_path = manifest_path):
+            key = (img_path.as_posix(), rec_path.as_posix())
+            if key not in seen:
+                seen.add(key)
+                pairs.append((img_path, rec_path))
+    return pairs
 
 def load_grid_config(config_path: str | Path) -> ScenarioGridConfig:
     defaults = ScenarioGridConfig()
@@ -338,11 +391,6 @@ def run_stage1_screenshot(pdf_path: str | Path, output_dir: str | Path, page_ind
     else:
         copy_counts = None
 
-    if target_models is not None:
-        resolved_models = list(target_models)
-    else:
-        resolved_models = list(DEFAULT_TARGET_MODELS)
-
     scenario_settings: dict[str, object] = {
         "scaling": scaling,
         "zoom": 1.0,
@@ -357,9 +405,6 @@ def run_stage1_screenshot(pdf_path: str | Path, output_dir: str | Path, page_ind
         "subpixel_text": subpixel_text,
         "image_smoothing": image_smoothing,
         "renderer_version": renderer_version,
-        "target_models": resolved_models,
-        "openai_detail": openai_detail,
-        "gemini_media_resolution": gemini_media_resolution,
     }
     scenario_id = build_scenario_id(params = {
         "source_pdf_sha256": pdf_sha256,
@@ -394,7 +439,8 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                       config: ScenarioGridConfig | None = None,
                       generator_json_path: str | Path | None = None,
                       marker_word: str | None = None,
-                      allow_no_generator_json: bool | None = None) -> list[tuple[Path, Path]]:
+                      allow_no_generator_json: bool | None = None,
+                      manifest_path: str | Path | None = None) -> list[tuple[Path, Path]]:
     pdf_path = Path(pdf_path)
     output_dir = Path(output_dir)
     if config is not None:
@@ -431,8 +477,9 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
     render_cache: dict[tuple[int, float, float, tuple[int, int] | None], RenderResult] = {}
     text_box_cache: dict[tuple[int, float, float, tuple[int, int] | None], tuple[int, int, int, int] | None] = {}
     outputs: list[tuple[Path, Path]] = []
+    manifest_entries: list[dict[str, object]] = []
     skipped_by_crop: dict[str, dict[str, int]] = {}
-    target_models_list = list(cfg.target_models)
+    renderer_version: str | None = None
 
     try:
         renderer_version = renderer.version
@@ -574,9 +621,6 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                                     "subpixel_text": cfg.subpixel_text,
                                                     "image_smoothing": cfg.image_smoothing,
                                                     "renderer_version": renderer_version,
-                                                    "target_models": target_models_list,
-                                                    "openai_detail": cfg.openai_detail,
-                                                    "gemini_media_resolution": cfg.gemini_media_resolution,
                                                 }
                                                 scenario_id = build_scenario_id(params = {
                                                     "source_pdf_sha256": pdf_sha256,
@@ -600,7 +644,24 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                                         expected_generator_json_sha256 = gen_json_sha256,
                                                         expected_scenario_id = scenario_id,
                                                         expected_scenario_settings = scenario_settings):
+                                                    _refresh_cached_model_sizing_if_needed(
+                                                        json_path = json_path,
+                                                        target_models = cfg.target_models,
+                                                        openai_detail = cfg.openai_detail,
+                                                        gemini_media_resolution = cfg.gemini_media_resolution,
+                                                    )
                                                     outputs.append((img_path, json_path))
+                                                    manifest_entries.append({
+                                                        "scenario_id": scenario_id,
+                                                        "page_index": page_index,
+                                                        "crop_name": crop_name,
+                                                        "scaling": scaling,
+                                                        "zoom": zoom,
+                                                        "theme": theme,
+                                                        "cached": True,
+                                                        "image": img_path.as_posix(),
+                                                        "record": json_path.as_posix(),
+                                                    })
                                                     continue
 
                                                 if cache_key not in render_cache:
@@ -660,6 +721,17 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                                     gemini_media_resolution = cfg.gemini_media_resolution)
                                                 saved_json = save_record(record = record, json_path = json_path)
                                                 outputs.append((saved_img, saved_json))
+                                                manifest_entries.append({
+                                                    "scenario_id": scenario_id,
+                                                    "page_index": page_index,
+                                                    "crop_name": crop_name,
+                                                    "scaling": scaling,
+                                                    "zoom": zoom,
+                                                    "theme": theme,
+                                                    "cached": False,
+                                                    "image": saved_img.as_posix(),
+                                                    "record": saved_json.as_posix(),
+                                                })
                                 continue
 
                             if crop_name == "half_page":
@@ -719,9 +791,6 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                                 "subpixel_text": cfg.subpixel_text,
                                                 "image_smoothing": cfg.image_smoothing,
                                                 "renderer_version": renderer_version,
-                                                "target_models": target_models_list,
-                                                "openai_detail": cfg.openai_detail,
-                                                "gemini_media_resolution": cfg.gemini_media_resolution,
                                             }
                                             if crop_name == "half_page":
                                                 scenario_settings["crop_width_frac"] = spec.width_frac
@@ -752,7 +821,24 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                                     expected_generator_json_sha256 = gen_json_sha256,
                                                     expected_scenario_id = scenario_id,
                                                     expected_scenario_settings = scenario_settings):
+                                                _refresh_cached_model_sizing_if_needed(
+                                                    json_path = json_path,
+                                                    target_models = cfg.target_models,
+                                                    openai_detail = cfg.openai_detail,
+                                                    gemini_media_resolution = cfg.gemini_media_resolution,
+                                                )
                                                 outputs.append((img_path, json_path))
+                                                manifest_entries.append({
+                                                    "scenario_id": scenario_id,
+                                                    "page_index": page_index,
+                                                    "crop_name": crop_name,
+                                                    "scaling": scaling,
+                                                    "zoom": zoom,
+                                                    "theme": theme,
+                                                    "cached": True,
+                                                    "image": img_path.as_posix(),
+                                                    "record": json_path.as_posix(),
+                                                })
                                                 continue
 
                                             if cache_key not in render_cache:
@@ -813,8 +899,49 @@ def run_scenario_grid(pdf_path: str | Path, output_dir: str | Path,
                                                 gemini_media_resolution = cfg.gemini_media_resolution)
                                             saved_json = save_record(record = record, json_path = json_path)
                                             outputs.append((saved_img, saved_json))
+                                            manifest_entries.append({
+                                                "scenario_id": scenario_id,
+                                                "page_index": page_index,
+                                                "crop_name": crop_name,
+                                                "scaling": scaling,
+                                                "zoom": zoom,
+                                                "theme": theme,
+                                                "cached": False,
+                                                "image": saved_img.as_posix(),
+                                                "record": saved_json.as_posix(),
+                                            })
     finally:
         renderer.close()
+
+    if manifest_path is not None:
+        resolved_manifest = Path(manifest_path)
+    else:
+        resolved_manifest = output_dir / f"{pdf_path.stem}_run_manifest.json"
+
+    if resolved_gen_json is not None:
+        gen_json_str: str | None = resolved_gen_json.as_posix()
+    else:
+        gen_json_str = None
+
+    manifest_payload: dict[str, object] = {
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "source_pdf": pdf_path.as_posix(),
+        "source_pdf_sha256": pdf_sha256,
+        "generator_json": gen_json_str,
+        "generator_json_sha256": gen_json_sha256,
+        "output_dir": output_dir.as_posix(),
+        "renderer": cfg.renderer,
+        "renderer_version": renderer_version,
+        "simulator_commit": commit_hash,
+        "simulator_git_dirty": git_dirty,
+        "target_models": list(cfg.target_models),
+        "openai_detail": cfg.openai_detail,
+        "gemini_media_resolution": cfg.gemini_media_resolution,
+        "skipped_by_crop": skipped_by_crop,
+        "screenshot_count": len(manifest_entries),
+        "entries": manifest_entries,
+    }
+    save_record(record = manifest_payload, json_path = resolved_manifest)
 
     if skipped_by_crop:
         summary_parts: list[str] = []
